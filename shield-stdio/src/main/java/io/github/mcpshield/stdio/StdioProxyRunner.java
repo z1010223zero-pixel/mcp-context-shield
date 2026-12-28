@@ -288,14 +288,16 @@ public final class StdioProxyRunner {
                         break;
                     }
                     if (bounded.unterminatedOverflow()) {
+                        pemTracker.finishLine();
                         proxyErr.println("[upstream-stderr] [REDACTED:UNTERMINATED_OVERSIZED_STDERR_LINE_OMITTED] "
                                 + "[truncated unterminated oversized stderr line after "
                                 + bounded.totalCharsRead() + " chars; suppressing further stderr]");
                         break;
                     }
                     if (bounded.oversized()) {
+                        pemTracker.finishLine();
                         // Oversized line PEM state was already updated chronologically across prefix + discarded tail
-                        // in O(1) memory; emit ONLY a body-free conservative placeholder.
+                        // in O(1) memory with chunk-split-invariant overlap; emit ONLY a body-free conservative placeholder.
                         proxyErr.println("[upstream-stderr] [REDACTED:OVERSIZED_STDERR_LINE_OMITTED] "
                                 + "[truncated oversized stderr line: " + bounded.totalCharsRead() + " chars]");
                     } else {

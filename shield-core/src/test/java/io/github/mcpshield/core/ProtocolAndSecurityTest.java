@@ -1486,4 +1486,162 @@ class ProtocolAndSecurityTest {
         handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"tools\":[{\"name\":\"tool_post_multi\"}]}}");
         assertTrue(invokeToolAndGetText(handler, 42, "tool_post_multi", payload).contains("handle_id: "));
     }
+
+    @Test
+    void cs003PartialEncodingUnitTruncationAndLegitimateFieldFidelityAcrossEgress() throws Exception {
+        RedactionEngine engine = new RedactionEngine();
+
+        // 1. Synthetic secrets truncated at partial encoding units across DQ, SQ, and escaped JSON
+        String[] truncatedInputs = {
+                "password=\"fake_dq_trunc_987\\",
+                "password=\"fake_dq_uni_987\\u00",
+                "password=\"fake_dq_pct_987%2",
+                "password=\"fake_dq_sur_987\uD83D",
+                "token='fake_sq_trunc_987\\",
+                "\\\"password\\\":\\\"fake_ej_trunc_987",
+                "\\\"password\\\":\\\"fake_ej_mid_987\\",
+                "\\\"password\\\":\\\"fake_ej_uni_987\\\\u00"
+        };
+        String[] secretFrags = {
+                "fake_dq_trunc_987", "fake_dq_uni_987", "fake_dq_pct_987", "fake_dq_sur_987",
+                "fake_sq_trunc_987", "fake_ej_trunc_987", "fake_ej_mid_987", "fake_ej_uni_987"
+        };
+        for (int i = 0; i < truncatedInputs.length; i++) {
+            String out = engine.redactText(truncatedInputs[i]).redactedText();
+            assertFalse(out.contains(secretFrags[i]), "Truncated secret leaked for case " + i + ": " + out);
+            assertTrue(out.contains("[REDACTED:KV_SECRET]"), "Expected KV_SECRET redaction for case " + i + ": " + out);
+        }
+
+        // 2. Negative controls: legitimate closed short/null fields + adjacent business evidence MUST stay intact
+        String closedNeg = "password=\"null\" token=\"ok\" \\\"password\\\":\\\"null\\\", \\\"token\\\":\\\"ok\\\" detail=\"Caused by: java.sql.SQLTimeoutException: pool-9\"";
+        String closedNegOut = engine.redactText(closedNeg).redactedText();
+        assertEquals(closedNeg, closedNegOut, "Legitimate closed fields and adjacent evidence must not be altered");
+
+        // 3. Positive control: closed escaped-JSON secret redacts ONLY the secret, preserving adjacent evidence
+        String closedPos = "\\\"password\\\":\\\"fake_ej_closed_777\\\", \\\"cause\\\":\\\"Caused by: IllegalStateException: db-lock\\\"";
+        String closedPosOut = engine.redactText(closedPos).redactedText();
+        assertFalse(closedPosOut.contains("fake_ej_closed_777"));
+        assertTrue(closedPosOut.contains("[REDACTED:KV_SECRET]"));
+        assertTrue(closedPosOut.contains("Caused by: IllegalStateException: db-lock"));
+
+        // 4. Multi-egress verification: compressed tools/call + shield_read_chunk (1-to-1 lines), error/_meta, and stderr
+        StringBuilder logPayload = new StringBuilder();
+        logPayload.append("2026-12-29 WARN config password=\"fake_line1_trunc_987\\\n");
+        logPayload.append("2026-12-29 ERROR \\\"password\\\":\\\"fake_line2_ej_987\\\n");
+        logPayload.append("2026-12-29 INFO password=\"null\" \\\"password\\\":\\\"ok\\\" Caused by: java.lang.OutOfMemoryError: heap-cs003\n");
+        for (int i = 0; i < 60; i++) {
+            logPayload.append("2026-12-29 INFO filler line ").append(i).append(" padding_for_compression_threshold\n");
+        }
+
+        ShieldConfig cfg = strictConfig(null, Set.of("get_logs"), true);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, engine, new EvidenceStore(300, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.example.")),
+                new StatsLogger(null), "sess-cs003-enc", "up-cs003-enc"
+        );
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_logs\"}]}}");
+
+        String summary = invokeToolAndGetText(handler, 3, "get_logs", logPayload.toString());
+        assertTrue(summary.contains("handle_id: "), "Expected compressed summary");
+        assertFalse(summary.contains("fake_line1_trunc_987"));
+        assertFalse(summary.contains("fake_line2_ej_987"));
+        assertTrue(summary.contains("OutOfMemoryError: heap-cs003"));
+
+        String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+        McpProtocolHandler.Action chunkAct = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":1,\"end_line\":3}}}"
+        );
+        String chunkText = mapper.readTree(chunkAct.respondToClient()).path("result").path("content").get(0).path("text").asText();
+        assertFalse(chunkText.contains("fake_line1_trunc_987"));
+        assertFalse(chunkText.contains("fake_line2_ej_987"));
+        assertTrue(chunkText.contains("1: 2026-12-29 WARN config password=\"[REDACTED:KV_SECRET]"));
+        assertTrue(chunkText.contains("2: 2026-12-29 ERROR \\\"password\\\":\\\"[REDACTED:KV_SECRET]"));
+        assertTrue(chunkText.contains("3: 2026-12-29 INFO password=\"null\" \\\"password\\\":\\\"ok\\\" Caused by: java.lang.OutOfMemoryError: heap-cs003"));
+
+        // error.message + _meta egress
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{}}}");
+        String errResp = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"password=\\\"fake_err_trunc_987\\\\\"},\"_meta\":{\"note\":\"\\\"password\\\":\\\"null\\\" Caused by: EgressKeep\"}}"
+        ).respondToClient();
+        assertFalse(errResp.contains("fake_err_trunc_987"));
+        assertTrue(errResp.contains("[REDACTED:KV_SECRET]"));
+        assertTrue(errResp.contains("Caused by: EgressKeep"));
+
+        // stderr streaming egress
+        RedactionEngine.StreamingLineRedactor streamRedactor = engine.newStreamingLineRedactor();
+        String stderrOut = streamRedactor.redactStreamLine("password=\"fake_stderr_trunc_987\\");
+        assertFalse(stderrOut.contains("fake_stderr_trunc_987"));
+        assertTrue(stderrOut.contains("[REDACTED:KV_SECRET]"));
+        String stderrNext = streamRedactor.redactStreamLine("password=\"null\" Caused by: StderrKeep");
+        assertEquals("password=\"null\" Caused by: StderrKeep", stderrNext);
+    }
+
+    @Test
+    void cs006ChunkSplitInvarianceAndBoundedLabelCapPositiveAndNegativeControls() {
+        RedactionEngine engine = new RedactionEngine();
+        int[] chunkSizes = {1, 3, 7, 19, 64, 128, 256, 10000};
+
+        // Case 1 (Negative control): lookalike "PRIVATE KEYWORD" split across every possible chunk size -> NEVER enters PEM block
+        String keywordLine = "X".repeat(80) + "-----BEGIN RSA PRIVATE KEYWORD-----" + "Y".repeat(80);
+        assertFalse(runWholeLineState(engine, keywordLine));
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+            runChunkedLine(r, keywordLine, size);
+            assertFalse(r.isInPrivateKeyBlock(), "Lookalike KEYWORD falsely entered PEM state at chunkSize=" + size);
+            assertEquals("Caused by: safe_after_keyword", r.redactStreamLine("Caused by: safe_after_keyword"));
+        }
+
+        // Case 2 (Positive control): complete BEGIN..END followed by truncated EOL BEGIN on same line -> enters PEM identically for all splits
+        String completeThenTruncBegin = "A".repeat(70) + "-----BEGIN RSA PRIVATE KEY-----BODY-----END RSA PRIVATE KEY----- "
+                + "B".repeat(70) + "-----BEGIN EC PRIVATE KEY---";
+        assertTrue(runWholeLineState(engine, completeThenTruncBegin));
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+            runChunkedLine(r, completeThenTruncBegin, size);
+            assertTrue(r.isInPrivateKeyBlock(), "Truncated EOL BEGIN missed at chunkSize=" + size);
+            assertEquals("[REDACTED:PRIVATE_KEY:LINE_2]", r.redactStreamLine("FAKE_SECRET_BODY_LINE"));
+            assertEquals("[REDACTED:PRIVATE_KEY:LINE_3]", r.redactStreamLine("-----END EC PRIVATE KEY-----"));
+            assertFalse(r.isInPrivateKeyBlock());
+            assertEquals("Caused by: safe_after_recovery", r.redactStreamLine("Caused by: safe_after_recovery"));
+        }
+
+        // Case 3 (Explicit cap boundary: prefix == MAX_PEM_LABEL_PREFIX_CHARS = 64 -> recognized & closed identically)
+        String maxPrefix = "A".repeat(RedactionEngine.MAX_PEM_LABEL_PREFIX_CHARS - 1) + " ";
+        String atCapLine = "P".repeat(40) + "-----BEGIN " + maxPrefix + "PRIVATE KEY-----BODY-----END " + maxPrefix + "PRIVATE KEY-----" + "Q".repeat(40);
+        assertFalse(runWholeLineState(engine, atCapLine));
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+            runChunkedLine(r, atCapLine, size);
+            assertFalse(r.isInPrivateKeyBlock(), "At-cap complete PEM block failed to close at chunkSize=" + size);
+            assertEquals("Caused by: safe_at_cap", r.redactStreamLine("Caused by: safe_at_cap"));
+        }
+
+        // Case 4 (Over-cap boundary: prefix == MAX_PEM_LABEL_PREFIX_CHARS + 1 = 65 -> deterministic non-match across all splits)
+        String overCapPrefix = "A".repeat(RedactionEngine.MAX_PEM_LABEL_PREFIX_CHARS) + " ";
+        String overCapLine = "P".repeat(40) + "-----BEGIN " + overCapPrefix + "PRIVATE KEY-----";
+        assertFalse(runWholeLineState(engine, overCapLine));
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+            runChunkedLine(r, overCapLine, size);
+            assertFalse(r.isInPrivateKeyBlock(), "Over-cap prefix must behave identically across splits at chunkSize=" + size);
+        }
+    }
+
+    private static boolean runWholeLineState(RedactionEngine engine, String line) {
+        RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+        r.redactStreamLine(line);
+        return r.isInPrivateKeyBlock();
+    }
+
+    private static void runChunkedLine(RedactionEngine.StreamingLineRedactor redactor, String line, int chunkSize) {
+        RedactionEngine.StreamingLineRedactor.OversizedLinePemTracker tracker = redactor.beginOversizedLineScan();
+        for (int i = 0; i < line.length(); i += chunkSize) {
+            tracker.acceptChunk(line.substring(i, Math.min(line.length(), i + chunkSize)));
+        }
+        tracker.finishLine();
+    }
 }

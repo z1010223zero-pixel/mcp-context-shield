@@ -1201,4 +1201,58 @@ class StdioSubprocessIntegrationTest {
         assertTrue(lines.get(4).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
         assertTrue(lines.get(5).contains("[REDACTED:PRIVATE_KEY:LINE_2]"));
     }
+
+    @Test
+    void cs006OversizedStderrChunkBoundaryInvarianceAndSafeNextLineRecovery() throws Exception {
+        // Verify real subprocess oversized stderr handling when:
+        // 1) Lookalike "-----BEGIN RSA PRIVATE KEYWORD-----" straddles the 128-char prefix/tail boundary -> MUST NOT enter PEM state
+        // 2) Next normal diagnostic line passes through intact
+        // 3) Oversized line ends at EOL with truncated "-----BEGIN RSA PRIVATE KEY---" -> MUST enter PEM state via finishLine()
+        // 4) Next line secret body is redacted, then END marker closes state, and subsequent diagnostic line recovers cleanly
+        String serverPy = """
+                import sys, json
+                # Line 1: oversized with lookalike KEYWORD straddling the 128-char split ("KEY" at 128, "WORD" in tail)
+                prefix_pad = "P" * (128 - len("-----BEGIN RSA PRIVATE KEY"))
+                sys.stderr.write(prefix_pad + "-----BEGIN RSA PRIVATE KEYWORD-----" + ("Q" * 180) + "\\n")
+                # Line 2: normal diagnostic line MUST NOT be falsely redacted
+                sys.stderr.write("Caused by: safe-after-keyword-boundary\\n")
+                # Line 3: oversized with truncated PEM BEGIN right at EOL in discarded tail
+                sys.stderr.write(("R" * 300) + "-----BEGIN RSA PRIVATE KEY---\\n")
+                # Line 4: secret body line MUST be redacted
+                sys.stderr.write("FAKE_NEXT_LINE_KEY_BODY_999\\n")
+                # Line 5: END marker closes PEM block
+                sys.stderr.write("-----END RSA PRIVATE KEY-----\\n")
+                # Line 6: normal diagnostic line recovers cleanly
+                sys.stderr.write("Caused by: recovered-after-eol-begin\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 2048, 128
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "proxyErr=" + errText);
+        assertFalse(errText.contains("FAKE_NEXT_LINE_KEY_BODY_999"), "Secret body after EOL-truncated BEGIN leaked!");
+
+        List<String> lines = errText.lines().filter(l -> l.startsWith("[upstream-stderr] ")).toList();
+        assertEquals(6, lines.size(), "Expected 6 logical stderr lines, got: " + lines);
+        assertTrue(lines.get(0).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(1).contains("Caused by: safe-after-keyword-boundary"), "False positive trapped line 2: " + lines.get(1));
+        assertTrue(lines.get(2).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(3).contains("[REDACTED:PRIVATE_KEY:LINE_2]"), "Expected line 4 redacted: " + lines.get(3));
+        assertTrue(lines.get(4).contains("[REDACTED:PRIVATE_KEY:LINE_3]"), "Expected line 5 END redacted: " + lines.get(4));
+        assertTrue(lines.get(5).contains("Caused by: recovered-after-eol-begin"), "Expected line 6 recovered: " + lines.get(5));
+    }
 }
