@@ -99,3 +99,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：子进程新增测试确认超长逻辑行尾部丢弃、下一真实行恢复和有界读。截断诊断还应采用不含不完整正文的保守占位、保留正确跨行脱敏状态；补片段级两端正反对照、下一行恢复与资源上限，避免仅检查完整标记。未观察真实泄露或资源耗尽。
 
 三个已授权 Issue 已补复验进展和具体防御性验收，保持 OPEN，#2 维持 closed。外部交互客户端、固定竞品/同预算盲测与真实 Agent 仍未验，当前 CI 不代表发布/安全全覆盖。本轮未改开发分支。
+
+## 审核记录 008 · 2026-12-28 23:32（UTC+8）
+
+审核对象：[main@2dbbcbf](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/2dbbcbf89edf2479d3351a3e5f29f3ba408e4b65)，完整 SHA `2dbbcbf89edf2479d3351a3e5f29f3ba408e4b65`；独立模型 GPT-6.2 Astra Ultra。向前 2、落后 0，6 文件；基础保护及审计链核实。[精确 CI 52323790012/job161824915220](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52323790012/job/161824915220) Temurin21，24 core+1 SDK+13 subprocess+4 CLI+1 eval=43/43，零跳过，shaded JAR 打包成功。未本地重跑、未进行攻击或负载试验。
+
+- CS001/002/005/007 原范围维持 VERIFIED，#2 closed。
+- **CS-003 · P1 · PARTIAL/OPEN**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：畸形/转义字段及合成片段级摘要、缓存读取、检索、统计验证已改善并通过。剩余正常数据保真：完整合法普通字段不能被误判成不完整值，保守处理不得吞掉相邻非敏感业务证据。补对应正常/异常正反对照，保持行号与回溯。没有实测证据丢失或真实泄露，不公开未修复敏感细节。
+- **CS-004 · P1 · PARTIAL/OPEN**（[#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)）：首次容量回收的失效归属、正常顺序复用与明确新代恢复已实质通过；完整容量饱和与后续恢复仍需保证安全代际，防止此前未完成的发现和新契约混接。补饱和、合法恢复和旧归属不发布的并发合成正反例，源码推演，未观察实际串链。
+- **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：当前截断占位不含部分正文，实际子进程通过所测跨行脱敏状态与下一条正常诊断恢复。被丢弃的完整逻辑行仍需保证任意边界状态变更得到正确、保守处理；补合成状态起止与限额边界、后续安全恢复正反例，未观察真实泄露或资源耗尽。
+
+三个已有 Issue 已分别补充复验及防御性验收并回读，保持 OPEN，#2 closed。真实外部客户端、固定竞品公平对照、真实 Agent 诊断仍未测；不扩大自动化结论为全安全/发布。未修改开发分支。
