@@ -110,3 +110,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：当前截断占位不含部分正文，实际子进程通过所测跨行脱敏状态与下一条正常诊断恢复。被丢弃的完整逻辑行仍需保证任意边界状态变更得到正确、保守处理；补合成状态起止与限额边界、后续安全恢复正反例，未观察真实泄露或资源耗尽。
 
 三个已有 Issue 已分别补充复验及防御性验收并回读，保持 OPEN，#2 closed。真实外部客户端、固定竞品公平对照、真实 Agent 诊断仍未测；不扩大自动化结论为全安全/发布。未修改开发分支。
+
+## 审核记录 009 · 2026-12-29 01:31（UTC+8）
+
+审核对象：[main@20894dc](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/20894dcab5bb09550a6714c4e78c99535a0f7588)，完整 SHA `20894dcab5bb09550a6714c4e78c99535a0f7588`；独立模型 GPT-6.2 Astra Ultra。向前 2、落后 0，6 文件，基础保护与审计链核实。[精确 CI 52341500165/job161885740455](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52341500165/job/161885740455) checkout 一致，JDK21，26 core+1 SDK+14 subprocess+4 CLI+1 eval=46/46，无失败/跳过。未本地重跑或做攻击/负载试验。
+
+- **CS-004 · VERIFIED（原容量饱和/恢复及在途契约门槛）**，关联 [#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)：McpProtocolHandler:627–654 锁内建立新代并清理旧所有权，ProtocolAndSecurityTest:1442–1488 真饱和、旧在途结果不能覆盖、恢复合法多页发现均通过。按原限定门槛补评并关闭 #3；不是所有外部客户端验收。
+- **CS-003 · P1 · PARTIAL/OPEN**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：合法完整的普通字段及相邻正文保真和合成摘要/按行读取通过。仍需补充部分编码单元处截断的不完整值测试，兼顾合法字段及相邻证据保真，各输出边界使用合成正反对照。未观察真实泄露或证据丢失，不公开未修复细节。
+- **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：真实子进程测试覆盖丢弃尾部的状态起止/再进入及无正文占位、后续安全诊断恢复。剩余分块一致性：同一逻辑行的状态不应受分块位置影响，明确识别长度上限和保守策略；补不同分割、完整/未完成状态、下一行恢复正反对照。未观察实际泄露或资源耗尽。
+- CS001/002/005/007 维持限定 VERIFIED，#2 closed。#1/4 已补防御性验收并保持 OPEN，#2/3 closed。真实外部客户、同预算公平竞品对照、真实 Agent 诊断仍未验收。
+
+本轮仅更新独立审计文档和已有 Issue，未改开发分支。
