@@ -48,4 +48,19 @@ class ShieldCliTest {
         assertTrue(report.contains("Est. raw tokens : 6000"));
         assertTrue(report.contains("Est. out tokens : 500"));
     }
+
+    @Test
+    void formatStatsHandlesMissingFileCleanly(@TempDir Path tmp) throws Exception {
+        Path missing = tmp.resolve("does-not-exist.jsonl");
+        String report = ShieldStdioMain.formatStats(missing);
+        assertTrue(report.contains("No stats file found at:"));
+    }
+
+    @Test
+    void expandUserHomeHandlesBareTildeAbsoluteAndBlankPaths() {
+        assertNull(ShieldConfig.expandUserHome(null));
+        assertNull(ShieldConfig.expandUserHome("   "));
+        assertEquals(Path.of(System.getProperty("user.home")), ShieldConfig.expandUserHome("~"));
+        assertEquals(Path.of("/tmp/shield-stats.jsonl"), ShieldConfig.expandUserHome("/tmp/shield-stats.jsonl"));
+    }
 }

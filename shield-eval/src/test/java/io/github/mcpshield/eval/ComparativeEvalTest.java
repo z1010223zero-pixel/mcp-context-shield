@@ -70,7 +70,8 @@ class ComparativeEvalTest {
                         || content.contains("Error")
                         || content.contains("Full GC")
                         || content.contains("Pause Full")
-                        || content.contains("timed out after"))) {
+                        || content.contains("timed out after")
+                        || content.contains("deadlock"))) {
                     primarySignalAnchor = lineNo;
                 }
                 if (content.contains("Caused by:")) {
@@ -97,12 +98,12 @@ class ComparativeEvalTest {
     }
 
     @Test
-    void runFiveCaseOfflineComparativeEvaluation() {
+    void runTenCaseOfflineComparativeEvaluation() {
         RedactionEngine redactor = new RedactionEngine();
         JvmLogCompressor compressor = new JvmLogCompressor(List.of("com.erp."));
         EvidenceStore store = new EvidenceStore(900L, 16 * 1024 * 1024L);
 
-        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (5 Java/JVM Fault Cases, Blind Summary Anchors, 0 LLM Quota) ===");
+        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (10 Java/JVM Fault Cases, Blind Summary Anchors, 0 LLM Quota) ===");
         System.out.printf("%-36s | %-7s | %-11s | %-9s | %-11s | %-24s | %-8s%n",
                 "Case", "RawTok", "HeadTailTok", "HT Recall", "ShieldTok*", "BlindRecall", "Secrets0");
         System.out.println("-".repeat(124));
@@ -143,7 +144,7 @@ class ComparativeEvalTest {
 
             // Verify evidence recall & exact original line number preservation against ground truth
             boolean shRecalled = fc.requiredEvidenceSubstrings().stream().allMatch(shSummary::contains);
-            boolean exactLinePreserved = verifiedText.contains("L" + fc.expectedRootCauseLine() + ":");
+            boolean exactLinePreserved = fc.expectedRootCauseLine() <= 0 || verifiedText.contains("L" + fc.expectedRootCauseLine() + ":");
 
             // Verify ZERO injected secrets remain in summary OR any cached chunk
             boolean zeroSecretLeak = fc.injectedSecrets().stream()
@@ -153,7 +154,7 @@ class ComparativeEvalTest {
                     fc.id(), rawTokens, htTokens,
                     htRecalled ? "PASS" : "MISS",
                     shTotalTokens,
-                    (shRecalled && exactLinePreserved) ? "PASS(" + blindAnchors + "->L" + fc.expectedRootCauseLine() + ")" : "FAIL",
+                    (shRecalled && exactLinePreserved) ? (fc.expectedRootCauseLine() > 0 ? "PASS(" + blindAnchors + "->L" + fc.expectedRootCauseLine() + ")" : "PASS(NO_ROOT_CAUSE)") : "FAIL",
                     zeroSecretLeak ? "PASS(" + red.redactionCount() + ")" : "LEAK!");
 
             assertTrue(shRecalled, "Shield failed to recall required evidence for " + fc.id());
