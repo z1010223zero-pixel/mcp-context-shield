@@ -75,3 +75,16 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-007 · P2 · OPEN（本轮新异步路由边界）**：虚拟请求在入队与真正执行间可能跨目录代际；StdioProxyRunner 的异步分支与 McpProtocolHandler 的动态虚拟工具路由必须一致。固定接收时的可靠本地路由，或明确受控拒绝；目录刷新/名称冲突前后，使用受控暂停验证每个在途请求恰得一次匹配 ID 的确定响应或一次转发，不静默丢弃、不重跑。为源码路径推演，未实测复现；独立于原检索工作量缺陷。
 
 #1–4 已补充复验证据保持 OPEN。新增 Stage 1 指南不等于真实客户端验收；正式 Modern/外部客户端、固定竞品与真实 Agent 诊断仍未测，不能宣布发布通过。
+
+## 审核记录 006 · 2026-12-28 20:32（UTC+8）
+
+审核对象：[main@cde6b22](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/cde6b227c0da05bc33966c54508e05cad42393ff)，完整 SHA `cde6b227c0da05bc33966c54508e05cad42393ff`；独立模型 GPT-6.2 Astra Ultra。向前 3、落后 0，9 文件；基础保护与审计链核实。[精确 CI 52294346558/job 161725381735](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52294346558/job/161725381735) 原始日志 Temurin21.0.13-2，20 core+1 SDK+11 subprocess+4 CLI+1 eval=37/37，零跳过，fat JAR 打包成功。不等于本地重跑、攻击或负载试验。
+
+- **CS-001/002 · VERIFIED（原范围）**：原容量、进程退出关停门槛维持。
+- **CS-003 · P1 · REOPENED**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：ProtocolAndSecurityTest:1012–1099 新合成字段、多本地错误及统计出口已补；前次本地错误残项实质修复。复杂自由文本边界及所有出口仍需合成完整性回归。未观察实际泄露，具体未修复细节不公开。
+- **CS-004 · P1 · REOPENED**（[#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)）：ProtocolAndSecurityTest:1102–1146 已测在途同游标重用歧义拒绝。McpProtocolHandler:319–324,373–385,507–525 的已占用分页链，在失败/异常终局仍需统一清理，避免合法重新发现误判重叠。补错误页、非正常结果与新链恢复回归，原交错链用例保持。源码推演，未观察真实数据泄露。
+- **CS-005 · VERIFIED**（[#2](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/2)）：StdioProxyRunner:303–326、StdioSubprocessIntegrationTest:737–875 已实测搜索暂停时另一读取先返回、饱和时明确受限、零多余上游调用；与 core 扫描中门闩互补。原预算/并发/退化验收闭环，已补证据关闭；非无界并发保证。
+- **CS-006 · P2 · OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：两方向读取途中超限有界失败、未决调用明确收尾与 LF/CRLF 已测；诊断截断还要按真实逻辑行处理、完整脱敏并保留下条真实行，补整行截断和下一行恢复合成回归。未观察实际资源耗尽或泄露。
+- **CS-007 · VERIFIED（原异步目录改名路径）**：McpProtocolHandler:164–211 固定接收时路由，子进程测试 973–1009 受控刷新/重名，旧本地请求正常完成，新上游请求恰一次转发、改名后本地请求正常；精确 CI 通过，非所有并发场景均验。
+
+十组合成评测（含两个负例）是离线证据召回；ComparativeEvalTest:111–119 的自建 head/tail 负例策略无检索、131–151 仅筛查返回块，不能声称公平等预算盲测 10:0 或完整缓存已审。Token 是估算；Official SDK Classic E2E 与 Modern 原始子进程互通已覆盖，不等于真实外部交互客户端/固定竞品/Agent 诊断。#2 已闭，#1/#3/#4 仍 OPEN；不宣布发布门槛通过。
