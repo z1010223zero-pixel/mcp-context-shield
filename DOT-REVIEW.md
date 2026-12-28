@@ -39,3 +39,14 @@
 - **CS-004 · P1 · OPEN**：`McpProtocolHandler.java:188–190,318–327,447–458` 工具目录变化通知未失效缓存契约，重新获取分页目录前仍可能基于旧 schema 压缩。应以目录 generation 和完整刷新为准，变化后的未知/过期契约默认不压缩，覆盖旧列表在途、分页、工具移除等回归。源码路径、未运行复现。
 
 验收边界：官方 Java SDK E2E 属 Classic，单页、无撞名；Modern 原始子进程测试并非外部交互客户端；分页和撞名覆盖应按实际测试路径精确标注，不把 `PROTOCOL_MATRIX.md:18` 的 SDK PASS 扩大为未测场景。固定竞品对照、真实 Agent 诊断仍未验，不能宣称正式发布门槛通过。
+
+## 审核记录 003 · 2026-12-28 16:28（UTC+8）
+
+审核对象：[main@10a7324](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/10a7324ce87e9550c6f7e756c8d1a0aa51196c8d)，完整 SHA `10a7324ce87e9550c6f7e756c8d1a0aa51196c8d`。独立模型 GPT-6.2 Astra Ultra；相对上轮向前 2 提交、落后 0，5 文件变化，修复 `38deb820efb8bd9f1725d1ff241be74f228a6f42`。基础保护与审计链核验。
+
+精确 [CI run 52254888459/job 161594534630](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52254888459/job/161594534630) 原始日志核查：JDK21、12 core + 1 SDK + 5 子进程 + 1 eval = 19/19，零失败和跳过，package 成功。本轮未本地执行代码。CS-001/002 原验收范围保持 VERIFIED。
+
+- **CS-003 · P1 · REOPENED**：已有新增合成负例（不完整输入、键值、未知元数据、可选统计等）通过，为实质改善；严格出口完整性仍需补证，继续用合成数据对每类出口/元数据的实际入口回归，不以普通样例通过证明无泄露。未观察到实际泄露；未修复的具体安全细节不在公开记录披露。
+- **CS-004 · P1 · REOPENED（收窄）**：目录变化通知即清空、忽略早发旧列表、顺序分页终页发布及新增 outputSchema/移除工具已由 `ProtocolAndSecurityTest:622–681` 验证。但 `McpProtocolHandler:185–199,431–455,522–532` 回包处理须绑定发起时已知契约和代际，不能只看当前目录；373–403 还需检查完整分页关联及预期 nextCursor。补跨代在途调用、孤立续页等负例，未知/不一致契约默认不压缩。此为源码路径推导，未运行复现。
+
+PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端、Modern 正式客户端、固定竞品和真实模型诊断仍未验，继续限制发布宣称。
