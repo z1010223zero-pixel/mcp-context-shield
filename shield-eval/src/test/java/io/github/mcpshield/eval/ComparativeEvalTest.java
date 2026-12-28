@@ -6,7 +6,10 @@ import io.github.mcpshield.core.RedactionEngine;
 import io.github.mcpshield.core.StatsLogger;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -15,9 +18,15 @@ import static org.junit.jupiter.api.Assertions.*;
  * Compares:
  *   1. Direct passthrough (原生直连)
  *   2. Built-in head/tail baseline (自建 head/tail 基线 — explicitly NOT claiming to be mcp_trunc_proxy)
- *   3. MCP Context Shield v0.1 (redact -> JVM evidence summary -> 1-chunk line-number verification)
+ *   3. MCP Context Shield v0.1 (redact -> JVM evidence summary -> BLIND chunk verification parsed solely from summary)
+ *
+ * Scope boundary: measures offline evidence recall and blind line-number traceability only;
+ * does NOT claim live LLM diagnostic accuracy or real client billing savings.
  */
 class ComparativeEvalTest {
+
+    private static final Pattern SUMMARY_LINE_ANCHOR = Pattern.compile("(?:^|\\s)L(\\d+):\\s+(.+)$");
+    private static final Pattern FIRST_AT_LINE = Pattern.compile("first at L(\\d+)");
 
     private static String builtInHeadTailBaseline(String text, int headLines, int tailLines) {
         String[] lines = text.split("\n", -1);
@@ -35,16 +44,68 @@ class ComparativeEvalTest {
         return sb.toString();
     }
 
+    /**
+     * Blindly picks 1-2 verification anchor line numbers using ONLY the compressed summary text
+     * (ZERO access to ground-truth expectedRootCauseLine).
+     * Strategy:
+     *   - Primary anchor: first explicit exception/GC/timeout signal line (L<n>:) in the summary,
+     *     falling back to thread-lock "first at L<n>" or first any L<n>: anchor.
+     *   - Secondary anchor (optional): deepest "Caused by:" line if separated by > 10 lines from primary anchor.
+     */
+    private static List<Integer> extractBlindAnchorLinesFromSummary(String summaryText) {
+        int primarySignalAnchor = -1;
+        int firstThreadLockAnchor = -1;
+        int lastCausedByLine = -1;
+        int firstAnyAnchorLine = -1;
+
+        for (String line : summaryText.split("\n")) {
+            Matcher m = SUMMARY_LINE_ANCHOR.matcher(line);
+            if (m.find()) {
+                int lineNo = Integer.parseInt(m.group(1));
+                String content = m.group(2);
+                if (firstAnyAnchorLine == -1) {
+                    firstAnyAnchorLine = lineNo;
+                }
+                if (primarySignalAnchor == -1 && (content.contains("Exception")
+                        || content.contains("Error")
+                        || content.contains("Full GC")
+                        || content.contains("Pause Full")
+                        || content.contains("timed out after"))) {
+                    primarySignalAnchor = lineNo;
+                }
+                if (content.contains("Caused by:")) {
+                    lastCausedByLine = lineNo;
+                }
+            }
+            if (firstThreadLockAnchor == -1 && line.contains("first at L")) {
+                Matcher lm = FIRST_AT_LINE.matcher(line);
+                if (lm.find()) {
+                    firstThreadLockAnchor = Integer.parseInt(lm.group(1));
+                }
+            }
+        }
+
+        List<Integer> anchors = new ArrayList<>();
+        int first = primarySignalAnchor > 0 ? primarySignalAnchor
+                : (firstThreadLockAnchor > 0 ? firstThreadLockAnchor
+                : (firstAnyAnchorLine > 0 ? firstAnyAnchorLine : 1));
+        anchors.add(first);
+        if (lastCausedByLine > 0 && Math.abs(lastCausedByLine - first) > 10) {
+            anchors.add(lastCausedByLine);
+        }
+        return anchors;
+    }
+
     @Test
     void runFiveCaseOfflineComparativeEvaluation() {
         RedactionEngine redactor = new RedactionEngine();
         JvmLogCompressor compressor = new JvmLogCompressor(List.of("com.erp."));
         EvidenceStore store = new EvidenceStore(900L, 16 * 1024 * 1024L);
 
-        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (5 Java/JVM Fault Cases, 0 LLM API Quota Used) ===");
-        System.out.printf("%-34s | %-8s | %-12s | %-12s | %-12s | %-12s | %-8s%n",
-                "Case", "RawTok", "HeadTailTok", "HT Recall", "ShieldTok*", "Sh Recall", "Secrets0");
-        System.out.println("-".repeat(112));
+        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (5 Java/JVM Fault Cases, Blind Summary Anchors, 0 LLM Quota) ===");
+        System.out.printf("%-36s | %-7s | %-11s | %-9s | %-11s | %-24s | %-8s%n",
+                "Case", "RawTok", "HeadTailTok", "HT Recall", "ShieldTok*", "BlindRecall", "Secrets0");
+        System.out.println("-".repeat(124));
 
         for (FaultFixtures.FaultCase fc : FaultFixtures.allCases()) {
             int rawTokens = StatsLogger.estimateTokens(fc.rawLog());
@@ -56,7 +117,7 @@ class ComparativeEvalTest {
                     ? false // head/tail gives no insufficient-evidence warning & misses mid-log symptom
                     : fc.requiredEvidenceSubstrings().stream().allMatch(htSummary::contains);
 
-            // Shield v0.1: redact FIRST -> store -> JVM compress -> verify 1 chunk at expectedRootCauseLine
+            // Shield v0.1: redact FIRST -> store -> JVM compress -> BLIND chunk verification from summary ONLY
             RedactionEngine.RedactionResult red = redactor.redactText(fc.rawLog());
             EvidenceStore.StoreResult stored = store.storeRedacted("eval_sess", "eval_up", "fetch_log", red.redactedText());
             assertEquals(EvidenceStore.Status.OK, stored.status(), "Store failed for " + fc.id());
@@ -66,30 +127,37 @@ class ComparativeEvalTest {
             );
             String shSummary = comp.summaryText();
 
-            // Simulate 1 targeted verification read_chunk around expectedRootCauseLine
-            EvidenceStore.ReadResult verifyChunk = store.readChunk("eval_sess", "eval_up", handle,
-                    Math.max(1, fc.expectedRootCauseLine() - 2), 12);
-            assertEquals(EvidenceStore.Status.OK, verifyChunk.status());
+            // Blind retrieval: parse 1-2 anchor lines SOLELY from compressed summary (zero ground-truth oracle!)
+            List<Integer> blindAnchors = extractBlindAnchorLinesFromSummary(shSummary);
+            StringBuilder retrievedChunks = new StringBuilder();
+            int chunkTokens = 0;
+            for (int anchor : blindAnchors) {
+                EvidenceStore.ReadResult verifyChunk = store.readChunk("eval_sess", "eval_up", handle,
+                        Math.max(1, anchor - 2), 12);
+                assertEquals(EvidenceStore.Status.OK, verifyChunk.status());
+                retrievedChunks.append(verifyChunk.content()).append('\n');
+                chunkTokens += StatsLogger.estimateTokens(verifyChunk.content());
+            }
+            String verifiedText = retrievedChunks.toString();
+            int shTotalTokens = StatsLogger.estimateTokens(shSummary) + chunkTokens;
 
-            int shTotalTokens = StatsLogger.estimateTokens(shSummary) + StatsLogger.estimateTokens(verifyChunk.content());
-
-            // Verify evidence recall & exact original line number preservation
+            // Verify evidence recall & exact original line number preservation against ground truth
             boolean shRecalled = fc.requiredEvidenceSubstrings().stream().allMatch(shSummary::contains);
-            boolean exactLinePreserved = verifyChunk.content().contains("L" + fc.expectedRootCauseLine() + ":");
+            boolean exactLinePreserved = verifiedText.contains("L" + fc.expectedRootCauseLine() + ":");
 
-            // Verify ZERO injected secrets remain in summary OR cached chunk
+            // Verify ZERO injected secrets remain in summary OR any cached chunk
             boolean zeroSecretLeak = fc.injectedSecrets().stream()
-                    .noneMatch(sec -> shSummary.contains(sec) || verifyChunk.content().contains(sec));
+                    .noneMatch(sec -> shSummary.contains(sec) || verifiedText.contains(sec));
 
-            System.out.printf("%-34s | %-8d | %-12d | %-12s | %-12d | %-12s | %-8s%n",
+            System.out.printf("%-36s | %-7d | %-11d | %-9s | %-11d | %-24s | %-8s%n",
                     fc.id(), rawTokens, htTokens,
                     htRecalled ? "PASS" : "MISS",
                     shTotalTokens,
-                    (shRecalled && exactLinePreserved) ? "PASS(L" + fc.expectedRootCauseLine() + ")" : "FAIL",
+                    (shRecalled && exactLinePreserved) ? "PASS(" + blindAnchors + "->L" + fc.expectedRootCauseLine() + ")" : "FAIL",
                     zeroSecretLeak ? "PASS(" + red.redactionCount() + ")" : "LEAK!");
 
             assertTrue(shRecalled, "Shield failed to recall required evidence for " + fc.id());
-            assertTrue(exactLinePreserved, "Exact original line number L" + fc.expectedRootCauseLine() + " drifted for " + fc.id());
+            assertTrue(exactLinePreserved, "Blind chunks " + blindAnchors + " missed expected L" + fc.expectedRootCauseLine() + " for " + fc.id());
             assertTrue(zeroSecretLeak, "Secret leaked in " + fc.id());
             if (fc.isNegativeControl()) {
                 assertTrue(comp.insufficientEvidence(), "Negative control must flag insufficientEvidence=true");
@@ -97,6 +165,6 @@ class ComparativeEvalTest {
                 assertFalse(comp.insufficientEvidence(), "Positive case must not flag insufficientEvidence");
             }
         }
-        System.out.println("*ShieldTok includes BOTH compressed summary AND 1 targeted 12-line read_chunk verification call.");
+        System.out.println("*ShieldTok includes BOTH compressed summary AND all blind 12-line read_chunk verification calls.");
     }
 }
