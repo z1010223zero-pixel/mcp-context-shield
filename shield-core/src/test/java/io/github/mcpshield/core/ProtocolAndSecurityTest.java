@@ -1378,4 +1378,112 @@ class ProtocolAndSecurityTest {
         handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"tools\":[{\"name\":\"tool_gen2\"}]}}");
         assertTrue(invokeToolAndGetText(handler, 23, "tool_gen2", payload).contains("handle_id: "));
     }
+
+    @Test
+    void cs003LegitimateClosedFieldsDoNotSwallowAdjacentEvidenceWhileUnclosedFailClosed(@TempDir Path tmp) throws Exception {
+        Path statsPath = tmp.resolve("cs003-fidelity-controls.jsonl");
+        RedactionEngine redactor = new RedactionEngine();
+        ShieldConfig cfg = strictConfig(statsPath, Set.of("get_logs"), false);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsPath), "s-cs003-fid", "u-1"
+        );
+
+        String sample = String.join("\n",
+                "L1 password=\"null\" Caused by: java.sql.SQLTimeoutException: pool exhausted",
+                "L2 token=\"ok\" ORDER_BUSINESS_EVIDENCE_101",
+                "L3 secret='' status=healthy",
+                "L4 password=\"FRAG_VALID_SECRET_88\" Caused by: java.lang.IllegalStateException: biz_after_secret",
+                "L5 token=\"FRAG_TRUE_UNCLOSED_1 FRAG_TRUE_UNCLOSED_2",
+                "L6 \tat com.erp.order.OrderService.place(OrderService.java:305)"
+        );
+
+        RedactionEngine.RedactionResult res = redactor.redactText(sample);
+        String out = res.redactedText();
+        // Genuine secrets (closed and genuinely unclosed) MUST be redacted
+        assertFalse(out.contains("FRAG_VALID_SECRET_88"));
+        assertFalse(out.contains("FRAG_TRUE_UNCLOSED_1"));
+        assertFalse(out.contains("FRAG_TRUE_UNCLOSED_2"));
+        // Legitimate closed fields and adjacent business evidence MUST NOT be swallowed!
+        assertTrue(out.contains("password=\"null\" Caused by: java.sql.SQLTimeoutException: pool exhausted"));
+        assertTrue(out.contains("token=\"ok\" ORDER_BUSINESS_EVIDENCE_101"));
+        assertTrue(out.contains("secret='' status=healthy"));
+        assertTrue(out.contains("Caused by: java.lang.IllegalStateException: biz_after_secret"));
+        assertTrue(out.contains("OrderService.java:305"));
+        assertEquals(6, out.split("\n", -1).length);
+
+        // Verify full compressed summary + read_chunk line-number fidelity
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        StringBuilder big = new StringBuilder();
+        for (int i = 1; i <= 25; i++) {
+            big.append("2026-12-28 INFO pad ").append(i).append(" ").append("p".repeat(30)).append("\n");
+        }
+        big.append(sample);
+
+        String summary = invokeToolAndGetText(handler, 2, "get_logs", big.toString());
+        assertTrue(summary.contains("Caused by: java.sql.SQLTimeoutException: pool exhausted"));
+        assertTrue(summary.contains("Caused by: java.lang.IllegalStateException: biz_after_secret"));
+        assertFalse(summary.contains("FRAG_VALID_SECRET_88"));
+        assertFalse(summary.contains("FRAG_TRUE_UNCLOSED_1"));
+
+        String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+        String chunk = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":26,\"limit\":6}}}"
+        ).respondToClient();
+        assertTrue(chunk.contains("L26: L1 password=\\\"null\\\" Caused by: java.sql.SQLTimeoutException: pool exhausted"));
+        assertTrue(chunk.contains("L27: L2 token=\\\"ok\\\" ORDER_BUSINESS_EVIDENCE_101"));
+        assertTrue(chunk.contains("L31: L6"));
+        assertFalse(chunk.contains("FRAG_TRUE_UNCLOSED_2"));
+    }
+
+    @Test
+    void cs004FullCapacitySaturationRecoveryAdvancesGenerationAndRejectsStaleInFlight() throws Exception {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 128,
+                Set.of(), Set.of(), Set.of("tool_stale", "tool_recovered", "tool_post_multi"),
+                "shield_", 900L, 1024 * 1024L,
+                List.of("com.erp."), null
+        );
+        // maxActivePaginationChains = 1 -> ambiguousCursors cap = 4 -> triggers full paginationCapacityExhausted cleanly
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(900L, 1024 * 1024L),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null), "s-cs004-sat", "up-1", 1
+        );
+        String payload = "2026-12-28 INFO filler line\n".repeat(40);
+        long genBefore = handler.getCatalogGeneration();
+
+        // 1. Start an early in-flight tools/list (id=1) BEFORE saturation that will return LATE
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+
+        // 2. Drive 6 concurrent page-1 responses to exhaust both activePaginationChains (cap=1) and ambiguousCursors (cap=4)
+        for (int i = 10; i < 16; i++) {
+            handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":" + i + ",\"method\":\"tools/list\",\"params\":{}}");
+            handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":" + i + ",\"result\":{\"tools\":[{\"name\":\"tool_stale\"}],\"nextCursor\":\"C_SAT_" + i + "\"}}");
+        }
+
+        // While saturated, multi-page chain MUST NOT publish
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_SAT_15\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"tools\":[{\"name\":\"tool_stale\"}]}}");
+        assertFalse(invokeToolAndGetText(handler, 21, "tool_stale", payload).contains("handle_id: "));
+
+        // 3. Clean single-page tools/list recovery MUST advance catalogGeneration and publish tool_recovered
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":{\"tools\":[{\"name\":\"tool_recovered\"}]}}");
+        assertTrue(handler.getCatalogGeneration() > genBefore, "Saturation recovery must advance catalogGeneration");
+        assertTrue(invokeToolAndGetText(handler, 31, "tool_recovered", payload).contains("handle_id: "));
+
+        // 4. Stale pre-saturation in-flight tools/list (id=1) now arrives -> MUST NOT overwrite or mix into recovered catalog!
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_stale\"}]}}");
+        assertFalse(invokeToolAndGetText(handler, 32, "tool_stale", payload).contains("handle_id: "));
+        assertTrue(invokeToolAndGetText(handler, 33, "tool_recovered", payload).contains("handle_id: "));
+
+        // 5. Fresh multi-page discovery in the new generation succeeds cleanly
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":40,\"result\":{\"tools\":[{\"name\":\"other_post\"}],\"nextCursor\":\"C_POST_1\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_POST_1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"tools\":[{\"name\":\"tool_post_multi\"}]}}");
+        assertTrue(invokeToolAndGetText(handler, 42, "tool_post_multi", payload).contains("handle_id: "));
+    }
 }

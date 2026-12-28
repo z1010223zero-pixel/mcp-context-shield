@@ -109,18 +109,24 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET_QUOTED_DQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,})(\")"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,})(\")"),
                     false
             ),
             new Rule(
                     "KV_SECRET_QUOTED_SQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*')(?!\\[REDACTED:|(?:null|true|false|none|empty)')((?:[^'\\\\\\r\\n]|\\\\.){4,})(')"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:|(?:null|true|false|none|empty)')((?:[^'\\\\\\r\\n]|\\\\.){4,})(')"),
                     false
             ),
-            // Malformed / unclosed quoted secret: fail closed to end of line while preserving 1-to-1 line count.
+            // Malformed / genuinely unclosed quoted secret (zero unescaped closing quote before EOL):
+            // fail closed to end of line without ever swallowing legitimate closed fields or adjacent business evidence.
             new Rule(
-                    "KV_SECRET_UNCLOSED_QUOTE",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*['\"])(?!\\[REDACTED:)([^\\r\\n]+)()"),
+                    "KV_SECRET_UNCLOSED_DQ",
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*(?<!\\\\)\")(?!\\[REDACTED:)((?:[^\"\\\\\\r\\n]|\\\\.)+)(?=\\r|\\n|$)()"),
+                    false
+            ),
+            new Rule(
+                    "KV_SECRET_UNCLOSED_SQ",
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:)((?:[^'\\\\\\r\\n]|\\\\.)+)(?=\\r|\\n|$)()"),
                     false
             ),
             new Rule(
@@ -184,6 +190,57 @@ public final class RedactionEngine {
             }
 
             return redactText(line).redactedText();
+        }
+
+        /**
+         * O(1)-memory incremental PEM state scanner for oversized/discarded logical lines (CS-006).
+         * Processes prefix + drained tail chunks chronologically with a bounded 96-char sliding overlap
+         * so BEGIN/END transitions anywhere in the line (including across chunk boundaries) update
+         * inPrivateKeyBlock accurately without buffering the oversized line.
+         */
+        public synchronized OversizedLinePemTracker beginOversizedLineScan() {
+            return new OversizedLinePemTracker();
+        }
+
+        public final class OversizedLinePemTracker {
+            private static final int OVERLAP_CHARS = 96;
+            private final StringBuilder window = new StringBuilder(384);
+
+            public void acceptChunk(String chunk) {
+                if (chunk == null || chunk.isEmpty()) {
+                    return;
+                }
+                synchronized (StreamingLineRedactor.this) {
+                    window.append(chunk);
+                    String text = window.toString();
+                    int pos = 0;
+                    while (pos < text.length()) {
+                        if (!inPrivateKeyBlock) {
+                            Matcher m = PEM_BEGIN_LINE.matcher(text);
+                            if (m.find(pos)) {
+                                inPrivateKeyBlock = true;
+                                privateKeyLineIndex = 1;
+                                pos = m.end();
+                                continue;
+                            }
+                            break;
+                        } else {
+                            Matcher m = PEM_END_LINE.matcher(text);
+                            if (m.find(pos)) {
+                                inPrivateKeyBlock = false;
+                                privateKeyLineIndex = 0;
+                                pos = m.end();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    int keepFrom = Math.max(pos, text.length() - OVERLAP_CHARS);
+                    if (keepFrom > 0) {
+                        window.delete(0, keepFrom);
+                    }
+                }
+            }
         }
     }
 
@@ -312,7 +369,7 @@ public final class RedactionEngine {
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]";
             case "JDBC_URL_CREDENTIAL", "URI_CREDENTIAL" ->
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]" + matcher.group(3);
-            case "KV_SECRET", "KV_SECRET_QUOTED_DQ", "KV_SECRET_QUOTED_SQ", "KV_SECRET_ESCAPED_JSON", "KV_SECRET_UNCLOSED_QUOTE" ->
+            case "KV_SECRET", "KV_SECRET_QUOTED_DQ", "KV_SECRET_QUOTED_SQ", "KV_SECRET_ESCAPED_JSON", "KV_SECRET_UNCLOSED_DQ", "KV_SECRET_UNCLOSED_SQ" ->
                     matcher.group(1) + matcher.group(2) + "[REDACTED:KV_SECRET]" + matcher.group(4);
             default -> "[REDACTED:" + rule.name() + "]";
         };

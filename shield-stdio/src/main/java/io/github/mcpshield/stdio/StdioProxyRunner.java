@@ -71,7 +71,18 @@ public final class StdioProxyRunner {
      * if maxDrainChars is reached without '\n', returns with unterminatedOverflow=true.
      */
     static BoundedLine readLineBounded(Reader reader, int maxChars, boolean stopOnOverflow, long maxDrainChars) throws IOException {
+        return readLineBounded(reader, maxChars, stopOnOverflow, maxDrainChars, null);
+    }
+
+    static BoundedLine readLineBounded(
+            Reader reader,
+            int maxChars,
+            boolean stopOnOverflow,
+            long maxDrainChars,
+            Consumer<String> oversizedChunkObserver
+    ) throws IOException {
         StringBuilder sb = new StringBuilder(Math.min(256, maxChars));
+        StringBuilder drainChunk = (oversizedChunkObserver != null) ? new StringBuilder(256) : null;
         long total = 0L;
         boolean oversized = false;
         boolean pendingCr = false;
@@ -81,6 +92,10 @@ public final class StdioProxyRunner {
             if (ch == '\n') {
                 // Pending '\r' immediately before '\n' is part of CRLF terminator, not payload
                 pendingCr = false;
+                if (oversized && drainChunk != null && !drainChunk.isEmpty()) {
+                    oversizedChunkObserver.accept(drainChunk.toString());
+                    drainChunk.setLength(0);
+                }
                 return new BoundedLine(sb.toString(), oversized, false, total);
             }
             if (pendingCr) {
@@ -92,12 +107,29 @@ public final class StdioProxyRunner {
                         sb.append('\r');
                     } else {
                         oversized = true;
+                        if (oversizedChunkObserver != null) {
+                            oversizedChunkObserver.accept(sb.toString());
+                            drainChunk.append('\r');
+                        }
                         if (stopOnOverflow) {
                             return new BoundedLine(sb.toString(), true, true, total);
                         }
                     }
-                } else if (total >= drainCap) {
-                    return new BoundedLine(sb.toString(), true, true, total);
+                } else {
+                    if (drainChunk != null) {
+                        drainChunk.append('\r');
+                        if (drainChunk.length() >= 256) {
+                            oversizedChunkObserver.accept(drainChunk.toString());
+                            drainChunk.setLength(0);
+                        }
+                    }
+                    if (total >= drainCap) {
+                        if (drainChunk != null && !drainChunk.isEmpty()) {
+                            oversizedChunkObserver.accept(drainChunk.toString());
+                            drainChunk.setLength(0);
+                        }
+                        return new BoundedLine(sb.toString(), true, true, total);
+                    }
                 }
             }
             if (ch == '\r') {
@@ -110,12 +142,29 @@ public final class StdioProxyRunner {
                     sb.append((char) ch);
                 } else {
                     oversized = true;
+                    if (oversizedChunkObserver != null) {
+                        oversizedChunkObserver.accept(sb.toString());
+                        drainChunk.append((char) ch);
+                    }
                     if (stopOnOverflow) {
                         return new BoundedLine(sb.toString(), true, true, total);
                     }
                 }
-            } else if (total >= drainCap) {
-                return new BoundedLine(sb.toString(), true, true, total);
+            } else {
+                if (drainChunk != null) {
+                    drainChunk.append((char) ch);
+                    if (drainChunk.length() >= 256) {
+                        oversizedChunkObserver.accept(drainChunk.toString());
+                        drainChunk.setLength(0);
+                    }
+                }
+                if (total >= drainCap) {
+                    if (drainChunk != null && !drainChunk.isEmpty()) {
+                        oversizedChunkObserver.accept(drainChunk.toString());
+                        drainChunk.setLength(0);
+                    }
+                    return new BoundedLine(sb.toString(), true, true, total);
+                }
             }
         }
         if (pendingCr) {
@@ -125,8 +174,18 @@ public final class StdioProxyRunner {
                     sb.append('\r');
                 } else {
                     oversized = true;
+                    if (oversizedChunkObserver != null) {
+                        oversizedChunkObserver.accept(sb.toString());
+                        drainChunk.append('\r');
+                    }
                 }
+            } else if (drainChunk != null) {
+                drainChunk.append('\r');
             }
+        }
+        if (oversized && drainChunk != null && !drainChunk.isEmpty()) {
+            oversizedChunkObserver.accept(drainChunk.toString());
+            drainChunk.setLength(0);
         }
         if (total == 0L) {
             return null; // EOF
@@ -219,12 +278,15 @@ public final class StdioProxyRunner {
         Thread stderrPump = Thread.ofVirtual().name("mcp-shield-stderr").start(() -> {
             try (BufferedReader errReader = new BufferedReader(
                     new InputStreamReader(upstream.getErrorStream(), StandardCharsets.UTF_8))) {
-                BoundedLine bounded;
-                while ((bounded = readLineBounded(errReader, maxStderrLineChars, false, stderrDrainCap)) != null) {
-                    // Always feed the bounded prefix through stderrRedactor to preserve cross-line PEM state,
-                    // but on oversized/truncated lines NEVER emit partial raw/scrubbed body text (which could
-                    // leak a secret fragment straddling the cutoff). Emit only a body-free conservative placeholder.
-                    String scrubbed = stderrRedactor.redactStreamLine(bounded.content());
+                while (true) {
+                    RedactionEngine.StreamingLineRedactor.OversizedLinePemTracker pemTracker =
+                            stderrRedactor.beginOversizedLineScan();
+                    BoundedLine bounded = readLineBounded(
+                            errReader, maxStderrLineChars, false, stderrDrainCap, pemTracker::acceptChunk
+                    );
+                    if (bounded == null) {
+                        break;
+                    }
                     if (bounded.unterminatedOverflow()) {
                         proxyErr.println("[upstream-stderr] [REDACTED:UNTERMINATED_OVERSIZED_STDERR_LINE_OMITTED] "
                                 + "[truncated unterminated oversized stderr line after "
@@ -232,9 +294,12 @@ public final class StdioProxyRunner {
                         break;
                     }
                     if (bounded.oversized()) {
+                        // Oversized line PEM state was already updated chronologically across prefix + discarded tail
+                        // in O(1) memory; emit ONLY a body-free conservative placeholder.
                         proxyErr.println("[upstream-stderr] [REDACTED:OVERSIZED_STDERR_LINE_OMITTED] "
                                 + "[truncated oversized stderr line: " + bounded.totalCharsRead() + " chars]");
                     } else {
+                        String scrubbed = stderrRedactor.redactStreamLine(bounded.content());
                         proxyErr.println("[upstream-stderr] " + scrubbed);
                     }
                 }

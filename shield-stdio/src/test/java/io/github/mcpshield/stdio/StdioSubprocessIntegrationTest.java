@@ -1144,4 +1144,61 @@ class StdioSubprocessIntegrationTest {
         assertTrue(upstreamStderrLines.get(3).contains("NEXT_REAL_AFTER_PEM_OK"));
         assertTrue(upstreamStderrLines.get(3).contains("[REDACTED:BEARER_TOKEN]"));
     }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs006OversizedStderrTracksPemTransitionsInDiscardedTailAndRecovers() throws Exception {
+        // Tests PEM BEGIN/END transitions occurring INSIDE the discarded tail (> 128 chars) of oversized stderr lines:
+        // Line 1: oversized with BEGIN in discarded tail -> Line 2 MUST be redacted as PEM body
+        // Line 3: oversized with END in discarded tail -> Line 4 MUST recover cleanly as normal diagnostic
+        // Line 5: oversized with BEGIN + END + another BEGIN in discarded tail -> Line 6 MUST be redacted fail-closed
+        String serverPy = """
+                import sys, json
+                sys.stderr.write(("P" * 160) + "-----BEGIN PRIVATE KEY----- FRAG_TAIL_START_001" + ("x" * 100) + "\\n")
+                sys.stderr.write("FRAG_BODY_AFTER_TAIL_BEGIN_111\\n")
+                sys.stderr.write(("Q" * 160) + "-----END PRIVATE KEY-----" + ("y" * 100) + "\\n")
+                sys.stderr.write("RECOVERED_AFTER_TAIL_END_OK Bearer FRAG_AFTER_TAIL_END_222\\n")
+                sys.stderr.write(("R" * 150) + "-----BEGIN PRIVATE KEY-----mid-----END PRIVATE KEY-----" + ("z" * 120) + "-----BEGIN PRIVATE KEY-----\\n")
+                sys.stderr.write("FRAG_REOPENED_IN_TAIL_333\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 2048, 128
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        assertEquals(0, code);
+
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        for (String frag : List.of(
+                "FRAG_TAIL_START_001", "FRAG_BODY_AFTER_TAIL_BEGIN_111",
+                "FRAG_AFTER_TAIL_END_222", "FRAG_REOPENED_IN_TAIL_333"
+        )) {
+            assertFalse(errText.contains(frag), "proxyErr leaked fragment: " + frag);
+        }
+
+        List<String> lines = errText.lines().filter(l -> l.startsWith("[upstream-stderr] ")).toList();
+        assertEquals(6, lines.size(), "Expected 6 logical stderr lines, got: " + lines);
+        assertTrue(lines.get(0).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(1).contains("[REDACTED:PRIVATE_KEY:LINE_2]"));
+        assertTrue(lines.get(2).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(3).contains("RECOVERED_AFTER_TAIL_END_OK"));
+        assertTrue(lines.get(3).contains("[REDACTED:BEARER_TOKEN]"));
+        assertTrue(lines.get(4).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(5).contains("[REDACTED:PRIVATE_KEY:LINE_2]"));
+    }
 }

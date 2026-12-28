@@ -627,14 +627,30 @@ public final class McpProtocolHandler {
                     } else {
                         boolean singlePageCleanRefresh = (pending.listRequestCursor() == null);
                         if (singlePageCleanRefresh || !paginationCapacityExhausted) {
+                            if (singlePageCleanRefresh && paginationCapacityExhausted) {
+                                // Establish a brand-new safe catalog generation when recovering from saturation so
+                                // zero earlier in-flight discoveries or calls from the saturated generation can mix.
+                                catalogGeneration.incrementAndGet();
+                                for (PaginationChain c : activePaginationChains.values()) {
+                                    if (c != null) {
+                                        c.invalidated = true;
+                                    }
+                                }
+                                for (PaginationChain c : inFlightCursorOwners.values()) {
+                                    if (c != null) {
+                                        c.invalidated = true;
+                                    }
+                                }
+                                activePaginationChains.clear();
+                                inFlightCursorOwners.clear();
+                                ambiguousCursors.clear();
+                                paginationCapacityExhausted = false;
+                            }
                             // Atomically publish ONLY a verified, non-invalidated complete send-time-bound chain
                             knownTools.clear();
                             knownTools.putAll(chain.tools);
                             observedUpstreamToolNames.clear();
                             observedUpstreamToolNames.addAll(chain.upstreamNames);
-                            if (singlePageCleanRefresh) {
-                                paginationCapacityExhausted = false;
-                            }
                             resolveVirtualToolCollision();
                         }
                     }
