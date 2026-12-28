@@ -24,8 +24,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * Enforces:
  * - Same-version in/out (Classic 2025-11-25 or Modern 2026-07-28); NO cross-version translation.
  * - Separate client-initiated vs server-initiated pending ID tables (prevents bidirectional ID collision).
- * - Catalog generation & full-refresh invalidation on notifications/tools/list_changed (CS-004):
- *   stale/in-flight/partial/removed tool contracts default to non-compression.
+ * - Catalog generation, per-chain cursor-validated pagination, and send-time call contract binding (CS-004):
+ *   orphan continuations, duplicate/expired cursors, interleaved incomplete chains, and cross-generation
+ *   in-flight calls default to non-compression.
  * - Strict single-text contract check (no outputSchema, no structuredContent, no extra item or result metadata, completed only).
  * - Strict order: redact FIRST -> summarize/index -> cache; unified full-tree egress redaction across ALL
  *   server->client paths (initialize, server/discover, tools/list, tools/call, requests, notifications, errors).
@@ -52,16 +53,27 @@ public final class McpProtocolHandler {
         }
     }
 
+    private record ToolMeta(String name, boolean hasOutputSchema) {}
+
     private record PendingClientCall(
             JsonNode idNode,
             String method,
             String toolName,
             long startedNanos,
             long catalogGeneration,
-            boolean isFirstListPage
+            String listRequestCursor,
+            ToolMeta sendTimeToolMeta
     ) {}
 
-    private record ToolMeta(String name, boolean hasOutputSchema) {}
+    private static final class PaginationChain {
+        final long generation;
+        final Map<String, ToolMeta> tools = new HashMap<>();
+        final Set<String> upstreamNames = new HashSet<>();
+
+        PaginationChain(long generation) {
+            this.generation = generation;
+        }
+    }
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final ShieldConfig config;
@@ -76,14 +88,12 @@ public final class McpProtocolHandler {
     private final Map<String, PendingClientCall> clientPending = new ConcurrentHashMap<>();
     private final Map<String, String> serverPending = new ConcurrentHashMap<>();
 
-    // Catalog generation state (synchronized by catalogLock for atomic full-refresh transitions)
+    // Catalog generation & per-chain cursor state (synchronized by catalogLock for atomic full-refresh transitions)
     private final Object catalogLock = new Object();
     private final AtomicLong catalogGeneration = new AtomicLong(1L);
     private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
     private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
-    private long stagedCatalogGeneration = -1L;
-    private final Map<String, ToolMeta> stagedTools = new HashMap<>();
-    private final Set<String> stagedUpstreamToolNames = new HashSet<>();
+    private final Map<String, PaginationChain> activePaginationChains = new HashMap<>();
 
     private volatile String detectedProtocol = "unknown";
     private volatile String readChunkToolName;
@@ -182,21 +192,30 @@ public final class McpProtocolHandler {
                         "Execution denied by policy for tool: " + toolName));
             }
 
+            // Snapshot generation AND send-time tool contract atomically under catalogLock
+            long sendGen;
+            ToolMeta sendMeta;
+            synchronized (catalogLock) {
+                sendGen = catalogGeneration.get();
+                sendMeta = knownTools.get(toolName);
+            }
             clientPending.put(idKey, new PendingClientCall(
-                    idNode.deepCopy(), method, toolName, System.nanoTime(), catalogGeneration.get(), false
+                    idNode.deepCopy(), method, toolName, System.nanoTime(), sendGen, null, sendMeta
             ));
             return Action.toUpstream(rawJson);
         }
 
-        boolean isFirstListPage = false;
+        String requestCursor = null;
         if ("tools/list".equals(method)) {
             JsonNode params = obj.get("params");
             JsonNode cursor = params != null ? params.get("cursor") : null;
-            isFirstListPage = (cursor == null || cursor.isNull() || cursor.asText("").isEmpty());
+            if (cursor != null && cursor.isTextual() && !cursor.asText().isEmpty()) {
+                requestCursor = cursor.asText();
+            }
         }
 
         clientPending.put(idKey, new PendingClientCall(
-                idNode.deepCopy(), method, "", System.nanoTime(), catalogGeneration.get(), isFirstListPage
+                idNode.deepCopy(), method, "", System.nanoTime(), catalogGeneration.get(), requestCursor, null
         ));
         return Action.toUpstream(rawJson);
     }
@@ -276,17 +295,15 @@ public final class McpProtocolHandler {
     }
 
     /**
-     * Immediately invalidates all cached tool contracts when upstream signals tools/list_changed.
-     * Any in-flight tools/list from an older generation will be ignored for contract caching, and
-     * any tools/call prior to a full refreshed tools/list defaults to non-compression.
+     * Immediately invalidates all cached tool contracts and active pagination chains when upstream
+     * signals tools/list_changed. Any in-flight tools/list or tools/call from an older generation
+     * will never populate contracts or trigger compression.
      */
     private void invalidateToolCatalog() {
         synchronized (catalogLock) {
             catalogGeneration.incrementAndGet();
             knownTools.clear();
-            stagedTools.clear();
-            stagedUpstreamToolNames.clear();
-            stagedCatalogGeneration = -1L;
+            activePaginationChains.clear();
         }
     }
 
@@ -373,34 +390,47 @@ public final class McpProtocolHandler {
     private Action handleToolsListResponse(ObjectNode envelope, ObjectNode resultObj, PendingClientCall pending) {
         JsonNode toolsNode = resultObj.get("tools");
         if (toolsNode instanceof ArrayNode toolsArr) {
-            boolean hasMorePages = resultObj.has("nextCursor") && !resultObj.get("nextCursor").isNull()
-                    && !resultObj.get("nextCursor").asText().isEmpty();
+            String nextCursor = (resultObj.has("nextCursor") && resultObj.get("nextCursor").isTextual()
+                    && !resultObj.get("nextCursor").asText().isEmpty())
+                    ? resultObj.get("nextCursor").asText() : null;
+            boolean hasMorePages = nextCursor != null;
 
             synchronized (catalogLock) {
                 long currentGen = catalogGeneration.get();
                 if (pending.catalogGeneration() == currentGen) {
-                    // Start a clean staging pass on a new generation or fresh page-1 request
-                    if (stagedCatalogGeneration != currentGen || pending.isFirstListPage()) {
-                        stagedTools.clear();
-                        stagedUpstreamToolNames.clear();
-                        stagedCatalogGeneration = currentGen;
-                    }
-                    for (JsonNode tool : toolsArr) {
-                        if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
-                            String name = tool.get("name").asText();
-                            boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
-                            stagedTools.put(name, new ToolMeta(name, hasOutputSchema));
-                            stagedUpstreamToolNames.add(name);
-                        }
+                    PaginationChain chain;
+                    if (pending.listRequestCursor() == null) {
+                        // Fresh page-1 starts its own isolated chain
+                        chain = new PaginationChain(currentGen);
+                    } else {
+                        // Continuation page MUST match an active expected cursor (single-use)
+                        chain = activePaginationChains.remove(pending.listRequestCursor());
                     }
 
-                    // Commit atomically ONLY when the full paginated catalog completes
-                    if (!hasMorePages) {
-                        knownTools.clear();
-                        knownTools.putAll(stagedTools);
-                        observedUpstreamToolNames.clear();
-                        observedUpstreamToolNames.addAll(stagedUpstreamToolNames);
-                        resolveVirtualToolCollision();
+                    if (chain != null && chain.generation == currentGen) {
+                        for (JsonNode tool : toolsArr) {
+                            if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
+                                String name = tool.get("name").asText();
+                                boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
+                                chain.tools.put(name, new ToolMeta(name, hasOutputSchema));
+                                chain.upstreamNames.add(name);
+                            }
+                        }
+
+                        if (hasMorePages) {
+                            // Bound concurrent chains map to avoid unbounded growth
+                            if (activePaginationChains.size() > 64) {
+                                activePaginationChains.clear();
+                            }
+                            activePaginationChains.put(nextCursor, chain);
+                        } else {
+                            // Atomically publish ONLY a verified complete chain
+                            knownTools.clear();
+                            knownTools.putAll(chain.tools);
+                            observedUpstreamToolNames.clear();
+                            observedUpstreamToolNames.addAll(chain.upstreamNames);
+                            resolveVirtualToolCollision();
+                        }
                     }
                 }
                 // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)
@@ -450,13 +480,14 @@ public final class McpProtocolHandler {
             return toJson(envelope);
         }
 
-        // Check strict compressibility contract
-        String contractViolation = checkCompressibilityContract(toolName, resultObj);
+        // Check strict compressibility contract bound to send-time contract AND current generation
+        String contractViolation = checkCompressibilityContract(pending, resultObj);
         if (contractViolation != null) {
             if (config.strictMode() && config.failClosedOnUnsupportedContent()
                     && config.isCompressionAllowed(toolName)
                     && !"TOOL_NOT_IN_COMPRESS_ALLOWLIST".equals(contractViolation)
-                    && !"TOOL_DECLARATION_UNOBSERVED".equals(contractViolation)) {
+                    && !"TOOL_DECLARATION_UNOBSERVED".equals(contractViolation)
+                    && !"CATALOG_GENERATION_MISMATCH".equals(contractViolation)) {
                 stats.record(sessionId, detectedProtocol, safeToolName, "STRICT_REJECT_" + contractViolation,
                         0, 0, 0, 0, metaRedactions, latencyMs);
                 return errorJson(envelope.get("id"), -32010,
@@ -518,18 +549,28 @@ public final class McpProtocolHandler {
 
     /**
      * Returns null if eligible for compression, or a machine-readable reason code otherwise.
+     * Binds compressibility to BOTH the send-time observed contract AND generation consistency.
      */
-    private String checkCompressibilityContract(String toolName, ObjectNode resultObj) {
+    private String checkCompressibilityContract(PendingClientCall pending, ObjectNode resultObj) {
+        String toolName = pending.toolName();
         if (!config.isCompressionAllowed(toolName)) {
             return "TOOL_NOT_IN_COMPRESS_ALLOWLIST";
         }
-        ToolMeta meta = knownTools.get(toolName);
-        if (meta == null) {
-            // Unobserved, invalidated by tools/list_changed, incomplete pagination, or removed tool: never compress!
+        ToolMeta sendMeta = pending.sendTimeToolMeta();
+        if (sendMeta == null) {
             return "TOOL_DECLARATION_UNOBSERVED";
         }
-        if (meta.hasOutputSchema()) {
+        if (sendMeta.hasOutputSchema()) {
             return "DECLARED_OUTPUT_SCHEMA";
+        }
+        ToolMeta currentMeta;
+        long currentGen;
+        synchronized (catalogLock) {
+            currentGen = catalogGeneration.get();
+            currentMeta = knownTools.get(toolName);
+        }
+        if (pending.catalogGeneration() != currentGen || currentMeta == null || !currentMeta.equals(sendMeta)) {
+            return "CATALOG_GENERATION_MISMATCH";
         }
         if (resultObj.has("isError") && resultObj.get("isError").asBoolean(false)) {
             return "IS_ERROR_RESULT";

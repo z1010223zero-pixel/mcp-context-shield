@@ -72,38 +72,55 @@ class StdioSubprocessIntegrationTest {
                     sys.stdout.flush()
                 """;
 
-        String clientTraffic = String.join("\n",
-                """
-                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}""",
-                """
-                {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
-                """
-                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_jvm_log","arguments":{}}}"""
-        ) + "\n";
-
-        ByteArrayInputStream clientIn = new ByteArrayInputStream(clientTraffic.getBytes(StandardCharsets.UTF_8));
-        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite, 8192);
+        PipedOutputStream clientOutPipe = new PipedOutputStream();
+        PipedInputStream clientOutRead = new PipedInputStream(clientOutPipe, 8192);
         ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
 
         StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", mockServerPy));
-        int exitCode = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
-        assertEquals(0, exitCode);
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                int code = runner.run(clientIn, clientOutPipe, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+                assertEquals(0, code);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            } finally {
+                try {
+                    clientOutPipe.close();
+                } catch (Exception ignored) {
+                }
+            }
+        });
+
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(clientOutRead, StandardCharsets.UTF_8))) {
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r1 = mapper.readTree(reader.readLine());
+            assertEquals("2025-11-25", r1.path("result").path("protocolVersion").asText());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r2 = mapper.readTree(reader.readLine());
+            assertEquals(3, r2.path("result").path("tools").size()); // fetch_jvm_log + 2 virtual tools
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r3 = mapper.readTree(reader.readLine());
+            String summary = r3.path("result").path("content").get(0).path("text").asText();
+            assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+            assertTrue(summary.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 60000ms"));
+
+            pipeWrite.close();
+        }
+        proxyThread.join(5_000L);
+        assertFalse(proxyThread.isAlive());
 
         // Verify upstream stderr secret was redacted!
         String errText = proxyErr.toString(StandardCharsets.UTF_8);
         assertFalse(errText.contains("DUMMY_STDERR_TOKEN_PLACEHOLDER_001"));
         assertTrue(errText.contains("[REDACTED:BEARER_TOKEN]"));
         assertTrue(errText.contains("Ignored non-JSON upstream stdout line"));
-
-        // Verify 3 valid JSON-RPC responses returned to client
-        String[] outLines = clientOut.toString(StandardCharsets.UTF_8).trim().split("\n");
-        assertEquals(3, outLines.length);
-        JsonNode r2 = mapper.readTree(outLines[1]);
-        assertEquals(3, r2.path("result").path("tools").size()); // fetch_jvm_log + 2 virtual tools
-        JsonNode r3 = mapper.readTree(outLines[2]);
-        String summary = r3.path("result").path("content").get(0).path("text").asText();
-        assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
-        assertTrue(summary.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 60000ms"));
     }
 
     @Test
@@ -358,5 +375,86 @@ class StdioSubprocessIntegrationTest {
         assertTrue(elapsedMs < 4_000L, "Bounded shutdown took too long: " + elapsedMs + "ms");
         String errText = proxyErr.toString(StandardCharsets.UTF_8);
         assertTrue(errText.contains("destroyForcibly()"));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void issue4BoundedReadEnforcesLimitsDuringReadForClientUpstreamAndStderr() throws Exception {
+        String serverPy = """
+                import sys, json
+                # Emit an oversized stderr line (> 128 chars) with a synthetic secret in the prefix AND tail
+                sys.stderr.write("ERR Bearer DUMMY_STDERR_PREFIX_001 " + ("s" * 400) + " Bearer DUMMY_STDERR_TAIL_001\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}
+                    elif method == "tools/call":
+                        # Emit an oversized upstream stdout frame (> 512 chars)
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "B" * 2000}]}}
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                """;
+
+        // Send: 1) normal initialize, 2) oversized client frame (> 512 chars), 3) normal tools/call triggering oversized upstream frame
+        String oversizedClientLine = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{\"pad\":\"" + "A".repeat(1200) + "\"}}";
+        String clientInput = String.join("\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}",
+                oversizedClientLine,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}"
+        ) + "\n";
+
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite, 8192);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        pipeWrite.write(clientInput.getBytes(StandardCharsets.UTF_8));
+        pipeWrite.flush();
+
+        // Small explicit limits: maxFrameChars=512, maxStderrLineChars=128
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 512, 128
+        );
+        runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        pipeWrite.close();
+
+        String[] outLines = clientOut.toString(StandardCharsets.UTF_8).trim().split("\n");
+        assertTrue(outLines.length >= 3, "Expected init + oversized client error + pending call error, got: " + outLines.length);
+
+        // Verify all 3 responses (order between local -32600 rejection and upstream init reply may interleave)
+        boolean sawInitResp = false;
+        boolean sawClientOversizedErr = false;
+        boolean sawPendingUpstreamOversizedErr = false;
+        for (String l : outLines) {
+            JsonNode n = mapper.readTree(l);
+            if (n.path("id").asInt(-1) == 1 && "2025-11-25".equals(n.path("result").path("protocolVersion").asText())) {
+                sawInitResp = true;
+            }
+            int code = n.path("error").path("code").asInt(0);
+            if (code == -32600 && n.path("error").path("message").asText().contains("exceeded maximum allowed size")) {
+                sawClientOversizedErr = true;
+            }
+            if (code == -32099 && n.path("id").asInt(-1) == 2
+                    && n.path("error").path("message").asText().contains("upstream_frame_exceeded_limit=512")) {
+                sawPendingUpstreamOversizedErr = true;
+            }
+        }
+        assertTrue(sawInitResp, "Expected successful initialize response id=1");
+        assertTrue(sawClientOversizedErr, "Expected -32600 error for oversized client frame");
+        assertTrue(sawPendingUpstreamOversizedErr, "Expected -32099 error for pending call id=2 on oversized upstream frame");
+
+        // 3. Oversized stderr line was truncated during read and redacted (zero secret leak from prefix or tail)
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertTrue(errText.contains("truncated oversized stderr line"));
+        assertFalse(errText.contains("DUMMY_STDERR_PREFIX_001"));
+        assertFalse(errText.contains("DUMMY_STDERR_TAIL_001"));
     }
 }

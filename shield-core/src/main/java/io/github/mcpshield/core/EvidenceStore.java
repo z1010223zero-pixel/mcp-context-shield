@@ -18,8 +18,19 @@ import java.util.regex.PatternSyntaxException;
 /**
  * Session-scoped, TTL-bounded, LRU byte-capped store for ALREADY-REDACTED evidence text.
  * Never stores raw unredacted content and never re-executes upstream tools.
+ *
+ * Concurrency & search budget contract:
+ * - Lookup/validation holds the store lock only briefly to obtain an immutable line snapshot;
+ *   line formatting (readChunk) and scanning (search) execute outside the lock so concurrent
+ *   reads on other handles are never blocked.
+ * - Both literal and regex search enforce explicit query length, character-step budget, and
+ *   wall-clock deadline, returning SEARCH_BUDGET_EXCEEDED cleanly when exceeded.
  */
 public final class EvidenceStore {
+
+    public static final int DEFAULT_MAX_QUERY_LENGTH = 256;
+    public static final long DEFAULT_SEARCH_STEP_BUDGET = 2_000_000L;
+    public static final long DEFAULT_SEARCH_TIMEOUT_MS = 500L;
 
     public enum Status {
         OK,
@@ -28,7 +39,8 @@ public final class EvidenceStore {
         HANDLE_EXPIRED,
         HANDLE_EVICTED,
         HANDLE_NOT_FOUND,
-        INVALID_QUERY
+        INVALID_QUERY,
+        SEARCH_BUDGET_EXCEEDED
     }
 
     public record StoreResult(
@@ -61,7 +73,7 @@ public final class EvidenceStore {
         final String sessionId;
         final String upstreamId;
         final String toolName;
-        final List<String> redactedLines;
+        final List<String> redactedLines; // Immutable snapshot (List.of)
         final long byteSize;
         final Instant expiresAt;
 
@@ -77,22 +89,92 @@ public final class EvidenceStore {
         }
     }
 
+    private static final class LookupResult {
+        final Status status;
+        final List<String> linesSnapshot;
+
+        LookupResult(Status status, List<String> linesSnapshot) {
+            this.status = status;
+            this.linesSnapshot = linesSnapshot;
+        }
+    }
+
+    private static final class BudgetExceededException extends RuntimeException {
+        BudgetExceededException(String msg) {
+            super(msg, null, false, false);
+        }
+    }
+
+    /**
+     * CharSequence wrapper that enforces both a hard character-step budget and a wall-clock deadline
+     * during regex evaluation, preventing catastrophic backtracking from stalling the proxy.
+     */
+    private static final class BudgetedCharSequence implements CharSequence {
+        private final CharSequence delegate;
+        private final long[] remainingSteps;
+        private final long deadlineNanos;
+        private int ticks;
+
+        BudgetedCharSequence(CharSequence delegate, long[] remainingSteps, long deadlineNanos) {
+            this.delegate = delegate;
+            this.remainingSteps = remainingSteps;
+            this.deadlineNanos = deadlineNanos;
+        }
+
+        @Override
+        public int length() {
+            return delegate.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (--remainingSteps[0] < 0) {
+                throw new BudgetExceededException("step budget exhausted");
+            }
+            if ((++ticks & 0xFF) == 0 && System.nanoTime() > deadlineNanos) {
+                throw new BudgetExceededException("time budget exhausted");
+            }
+            return delegate.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new BudgetedCharSequence(delegate.subSequence(start, end), remainingSteps, deadlineNanos);
+        }
+
+        @Override
+        public String toString() {
+            return delegate.toString();
+        }
+    }
+
     private final long ttlSeconds;
     private final long maxBytes;
     private final Clock clock;
+    private final int maxQueryLength;
+    private final long searchStepBudget;
+    private final long searchTimeoutMs;
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     private final Set<String> evictedHandles = new LinkedHashSet<>();
     private final Set<String> expiredHandles = new LinkedHashSet<>();
     private long currentBytes = 0L;
 
     public EvidenceStore(long ttlSeconds, long maxBytes) {
-        this(ttlSeconds, maxBytes, Clock.systemUTC());
+        this(ttlSeconds, maxBytes, Clock.systemUTC(), DEFAULT_MAX_QUERY_LENGTH, DEFAULT_SEARCH_STEP_BUDGET, DEFAULT_SEARCH_TIMEOUT_MS);
     }
 
     public EvidenceStore(long ttlSeconds, long maxBytes, Clock clock) {
+        this(ttlSeconds, maxBytes, clock, DEFAULT_MAX_QUERY_LENGTH, DEFAULT_SEARCH_STEP_BUDGET, DEFAULT_SEARCH_TIMEOUT_MS);
+    }
+
+    public EvidenceStore(long ttlSeconds, long maxBytes, Clock clock,
+                         int maxQueryLength, long searchStepBudget, long searchTimeoutMs) {
         this.ttlSeconds = Math.max(1L, ttlSeconds);
         this.maxBytes = Math.max(1024L, maxBytes);
         this.clock = clock;
+        this.maxQueryLength = Math.max(8, maxQueryLength);
+        this.searchStepBudget = Math.max(256L, searchStepBudget);
+        this.searchTimeoutMs = Math.max(10L, searchTimeoutMs);
     }
 
     /**
@@ -127,15 +209,24 @@ public final class EvidenceStore {
         return new StoreResult(Status.OK, handleId, bytes, maxBytes);
     }
 
-    public synchronized ReadResult readChunk(String sessionId, String upstreamId, String handleId,
-                                             int startLine, int limit) {
+    private synchronized LookupResult lookupLinesSnapshot(String sessionId, String upstreamId, String handleId) {
         purgeExpiredLocked();
         Status err = validateAccessLocked(sessionId, upstreamId, handleId);
         if (err != Status.OK) {
-            return new ReadResult(err, errorMessage(err, handleId), 0, 0, 0, "");
+            return new LookupResult(err, null);
         }
         Entry entry = entries.get(handleId);
-        int total = entry.redactedLines.size();
+        return new LookupResult(Status.OK, entry.redactedLines);
+    }
+
+    public ReadResult readChunk(String sessionId, String upstreamId, String handleId,
+                                int startLine, int limit) {
+        LookupResult lookup = lookupLinesSnapshot(sessionId, upstreamId, handleId);
+        if (lookup.status != Status.OK) {
+            return new ReadResult(lookup.status, errorMessage(lookup.status, handleId), 0, 0, 0, "");
+        }
+        List<String> lines = lookup.linesSnapshot;
+        int total = lines.size();
         int safeStart = Math.max(1, Math.min(startLine, Math.max(1, total)));
         int safeLimit = Math.max(1, Math.min(limit, 200));
         int endLine = Math.min(total, safeStart + safeLimit - 1);
@@ -145,20 +236,19 @@ public final class EvidenceStore {
             if (lineNo > safeStart) {
                 sb.append('\n');
             }
-            sb.append("L").append(lineNo).append(": ").append(entry.redactedLines.get(lineNo - 1));
+            sb.append("L").append(lineNo).append(": ").append(lines.get(lineNo - 1));
         }
         return new ReadResult(Status.OK, "OK", total, safeStart, endLine, sb.toString());
     }
 
-    public synchronized SearchResult search(String sessionId, String upstreamId, String handleId,
-                                            String query, boolean regex, int contextLines, int maxMatches) {
-        purgeExpiredLocked();
-        Status err = validateAccessLocked(sessionId, upstreamId, handleId);
-        if (err != Status.OK) {
-            return new SearchResult(err, errorMessage(err, handleId), 0, List.of());
-        }
+    public SearchResult search(String sessionId, String upstreamId, String handleId,
+                               String query, boolean regex, int contextLines, int maxMatches) {
         if (query == null || query.isEmpty()) {
             return new SearchResult(Status.INVALID_QUERY, "Query must not be empty", 0, List.of());
+        }
+        if (query.length() > maxQueryLength) {
+            return new SearchResult(Status.INVALID_QUERY,
+                    "Query exceeds maximum length (" + maxQueryLength + " chars)", 0, List.of());
         }
         Pattern compiled = null;
         if (regex) {
@@ -168,35 +258,66 @@ public final class EvidenceStore {
                 return new SearchResult(Status.INVALID_QUERY, "Invalid regex: " + ex.getDescription(), 0, List.of());
             }
         }
+
+        // Acquire lock ONLY to validate & capture immutable line snapshot; scan outside lock!
+        LookupResult lookup = lookupLinesSnapshot(sessionId, upstreamId, handleId);
+        if (lookup.status != Status.OK) {
+            return new SearchResult(lookup.status, errorMessage(lookup.status, handleId), 0, List.of());
+        }
+
+        List<String> lines = lookup.linesSnapshot;
         String lowerQuery = query.toLowerCase(Locale.ROOT);
-        Entry entry = entries.get(handleId);
         int ctx = Math.max(0, Math.min(contextLines, 5));
         int cap = Math.max(1, Math.min(maxMatches, 50));
 
         List<SearchMatch> matches = new ArrayList<>();
         int totalMatches = 0;
-        int totalLines = entry.redactedLines.size();
+        int totalLines = lines.size();
+        long[] remainingSteps = new long[]{searchStepBudget};
+        long deadlineNanos = System.nanoTime() + searchTimeoutMs * 1_000_000L;
 
-        for (int i = 0; i < totalLines; i++) {
-            String line = entry.redactedLines.get(i);
-            boolean hit = compiled != null
-                    ? compiled.matcher(line).find()
-                    : line.toLowerCase(Locale.ROOT).contains(lowerQuery);
-            if (hit) {
-                totalMatches++;
-                if (matches.size() < cap) {
-                    int from = Math.max(0, i - ctx);
-                    int to = Math.min(totalLines - 1, i + ctx);
-                    StringBuilder snippet = new StringBuilder();
-                    for (int j = from; j <= to; j++) {
-                        if (j > from) {
-                            snippet.append('\n');
-                        }
-                        snippet.append("L").append(j + 1).append(": ").append(entry.redactedLines.get(j));
+        try {
+            for (int i = 0; i < totalLines; i++) {
+                if (System.nanoTime() > deadlineNanos) {
+                    throw new BudgetExceededException("time budget exhausted");
+                }
+                String line = lines.get(i);
+                boolean hit;
+                if (compiled != null) {
+                    BudgetedCharSequence budgeted = new BudgetedCharSequence(line, remainingSteps, deadlineNanos);
+                    hit = compiled.matcher(budgeted).find();
+                } else {
+                    long cost = Math.max(1L, line.length());
+                    remainingSteps[0] -= cost;
+                    if (remainingSteps[0] < 0) {
+                        throw new BudgetExceededException("step budget exhausted");
                     }
-                    matches.add(new SearchMatch(i + 1, snippet.toString()));
+                    hit = line.toLowerCase(Locale.ROOT).contains(lowerQuery);
+                }
+                if (hit) {
+                    totalMatches++;
+                    if (matches.size() < cap) {
+                        int from = Math.max(0, i - ctx);
+                        int to = Math.min(totalLines - 1, i + ctx);
+                        StringBuilder snippet = new StringBuilder();
+                        for (int j = from; j <= to; j++) {
+                            if (j > from) {
+                                snippet.append('\n');
+                            }
+                            snippet.append("L").append(j + 1).append(": ").append(lines.get(j));
+                        }
+                        matches.add(new SearchMatch(i + 1, snippet.toString()));
+                    }
                 }
             }
+        } catch (BudgetExceededException ex) {
+            return new SearchResult(
+                    Status.SEARCH_BUDGET_EXCEEDED,
+                    "Search stopped (" + ex.getMessage() + "; maxSteps=" + searchStepBudget
+                            + ", timeoutMs=" + searchTimeoutMs + "); use a narrower literal query or read_chunk",
+                    totalMatches,
+                    matches
+            );
         }
         return new SearchResult(Status.OK, "OK", totalMatches, matches);
     }
@@ -257,23 +378,22 @@ public final class EvidenceStore {
     }
 
     private void recordTombstone(Set<String> set, String handleId) {
-        if (set.size() >= 1024) {
+        set.add(handleId);
+        if (set.size() > 1024) {
             Iterator<String> it = set.iterator();
             if (it.hasNext()) {
                 it.next();
                 it.remove();
             }
         }
-        set.add(handleId);
     }
 
     private String errorMessage(Status status, String handleId) {
         return switch (status) {
-            case ACCESS_DENIED -> "Access denied: handle does not belong to this session/upstream (" + handleId + ")";
-            case HANDLE_EXPIRED -> "Handle expired (TTL exceeded): " + handleId;
-            case HANDLE_EVICTED -> "Handle evicted due to cache capacity limit: " + handleId;
-            case HANDLE_NOT_FOUND -> "Handle not found: " + handleId;
-            case OVER_CAPACITY -> "Payload exceeded cache capacity limit and was not stored";
+            case ACCESS_DENIED -> "Access denied for handle " + handleId + " (session or upstream mismatch).";
+            case HANDLE_EXPIRED -> "Handle " + handleId + " has expired (TTL exceeded). Re-run the upstream tool if fresh data is required.";
+            case HANDLE_EVICTED -> "Handle " + handleId + " was evicted due to cache capacity limits.";
+            case HANDLE_NOT_FOUND -> "Handle " + handleId + " was not found.";
             default -> status.name();
         };
     }

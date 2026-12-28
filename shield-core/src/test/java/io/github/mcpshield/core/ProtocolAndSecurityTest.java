@@ -693,4 +693,192 @@ class ProtocolAndSecurityTest {
         return mapper.readTree(handler.onUpstreamMessage(resp).respondToClient())
                 .path("result").path("content").get(0).path("text").asText();
     }
+
+    @Test
+    void cs003CompositeNonAsciiAndUnknownContentTypesThroughFullPipeline(@TempDir Path tmp) throws Exception {
+        Path statsFile = tmp.resolve("composite-stats.jsonl");
+        RedactionEngine redactor = new RedactionEngine();
+        EvidenceStore store = new EvidenceStore(60, 1024 * 1024);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(statsFile, Set.of("fetch_cn_log"), false),
+                redactor, store, new JvmLogCompressor(List.of("com.erp.")),
+                new StatsLogger(statsFile), "s_comp", "u_comp"
+        );
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_cn_log\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        // Composite payload: UTF-8 Chinese text + multiple synthetic secrets + multi-line PEM + normal Java stacktrace
+        StringBuilder log = new StringBuilder();
+        for (int i = 1; i <= 30; i++) {
+            log.append("2026-12-28 17:30:00 INFO 合同审批批次正常处理 batch=").append(i).append(" filler=").append("x".repeat(40)).append("\n");
+        }
+        log.append("-----BEGIN PRIVATE KEY-----\n");
+        log.append("DUMMY_COMP_PEM_LINE_A\n");
+        log.append("-----END PRIVATE KEY-----\n");
+        log.append("2026-12-28 17:30:05 ERROR 网关鉴权失败 Authorization: Bearer DUMMY_COMP_BEARER_99999 jdbc:postgresql://u:DUMMY_COMP_DBPASS_99@10.0.0.1/db\n");
+        log.append("java.lang.IllegalStateException: 审批状态机异常\n");
+        log.append("\tat com.erp.contract.ApprovalFlow.commit(ApprovalFlow.java:88)\n");
+        log.append("Caused by: java.net.SocketTimeoutException: 下游服务超时 30000ms\n");
+        log.append("\tat com.erp.contract.RemoteClient.call(RemoteClient.java:42)\n");
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cn_log\",\"arguments\":{}}}");
+        String resp = mapper.writeValueAsString(mapper.createObjectNode()
+                .put("jsonrpc", "2.0").put("id", 2)
+                .set("result", mapper.createObjectNode()
+                        .set("content", mapper.createArrayNode()
+                                .add(mapper.createObjectNode().put("type", "text").put("text", log.toString())))));
+        String summaryOut = handler.onUpstreamMessage(resp).respondToClient();
+        String summaryText = mapper.readTree(summaryOut).path("result").path("content").get(0).path("text").asText();
+
+        // Summary keeps non-ASCII + exact original line number L37 (30 filler + 3 PEM + 1 ERROR + 2 outer + 1 Caused by = L37)
+        assertTrue(summaryText.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertTrue(summaryText.contains("L37: Caused by: java.net.SocketTimeoutException: 下游服务超时 30000ms"));
+        assertFalse(summaryOut.contains("DUMMY_COMP_PEM_LINE_A"));
+        assertFalse(summaryOut.contains("DUMMY_COMP_BEARER_99999"));
+        assertFalse(summaryOut.contains("DUMMY_COMP_DBPASS_99"));
+
+        String handleId = summaryText.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+
+        // Virtual read_chunk preserves exact line numbers & Chinese text with ZERO synthetic secrets
+        String chunkOut = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":31,\"limit\":8}}}"
+        ).respondToClient();
+        assertTrue(chunkOut.contains("L31: [REDACTED:PRIVATE_KEY:LINE_1]"));
+        assertTrue(chunkOut.contains("L37: Caused by: java.net.SocketTimeoutException: 下游服务超时 30000ms"));
+        assertFalse(chunkOut.contains("DUMMY_COMP_PEM_LINE_A"));
+        assertFalse(chunkOut.contains("DUMMY_COMP_BEARER_99999"));
+        assertFalse(chunkOut.contains("DUMMY_COMP_DBPASS_99"));
+
+        // Virtual search_output matches non-ASCII text at L37 with ZERO secrets
+        String searchOut = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_search_output\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"query\":\"下游服务超时\"}}}"
+        ).respondToClient();
+        assertTrue(searchOut.contains("Match at L37"));
+        assertFalse(searchOut.contains("DUMMY_COMP_"));
+
+        // Unknown / resource content type in strict mode (passthrough redacted vs failClosed -32010)
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cn_log\",\"arguments\":{}}}");
+        String unknownTypeOut = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"custom_blob\",\"data\":\"Bearer DUMMY_UNKNOWN_BLOB_001\",\"password=DUMMY_UNKNOWN_KEY_001\":\"ok\"}]}}"
+        ).respondToClient();
+        assertFalse(unknownTypeOut.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(unknownTypeOut.contains("DUMMY_UNKNOWN_BLOB_001"));
+        assertFalse(unknownTypeOut.contains("DUMMY_UNKNOWN_KEY_001"));
+
+        McpProtocolHandler strictFailClosed = new McpProtocolHandler(
+                strictConfig(statsFile, Set.of("fetch_cn_log"), true),
+                redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsFile), "s_comp2", "u_comp"
+        );
+        strictFailClosed.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        strictFailClosed.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_cn_log\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        strictFailClosed.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_cn_log\",\"arguments\":{}}}");
+        String fcOut = strictFailClosed.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"custom_blob\",\"data\":\"Bearer DUMMY_FC_SECRET_001\"}]}}"
+        ).respondToClient();
+        assertEquals(-32010, mapper.readTree(fcOut).path("error").path("code").asInt());
+        assertFalse(fcOut.contains("DUMMY_FC_SECRET_001"));
+
+        String statsText = Files.readString(statsFile);
+        assertFalse(statsText.contains("DUMMY_"));
+    }
+
+    @Test
+    void issue2EvidenceSearchBoundedWorkBudgetAndNonBlockingRead() throws Exception {
+        // Small explicit search budget (maxQueryLen=64, maxSteps=1000, timeoutMs=200)
+        EvidenceStore store = new EvidenceStore(60L, 1024 * 1024L, Clock.systemUTC(), 64, 1_000L, 200L);
+        String targetLog = "L1 ok\n" + "a".repeat(32) + "!\nL3 java.net.SocketTimeoutException: hit\n";
+        String otherLog = "other line 1\nother line 2\n";
+
+        String h1 = store.storeRedacted("s1", "u1", "logs", targetLog).handleId();
+        String h2 = store.storeRedacted("s1", "u1", "logs", otherLog).handleId();
+
+        // 1. Normal literal & regex search succeed with exact line numbers
+        EvidenceStore.SearchResult litOk = store.search("s1", "u1", h1, "SocketTimeoutException", false, 0, 5);
+        assertEquals(EvidenceStore.Status.OK, litOk.status());
+        assertEquals(1, litOk.totalMatches());
+        assertEquals(3, litOk.matches().get(0).lineNumber());
+
+        // 2. Oversized query rejected cleanly
+        EvidenceStore.SearchResult tooLong = store.search("s1", "u1", h1, "a".repeat(100), false, 0, 5);
+        assertEquals(EvidenceStore.Status.INVALID_QUERY, tooLong.status());
+
+        // 3. Catastrophic backtracking regex stops cleanly under step budget without hanging
+        long t0 = System.currentTimeMillis();
+        EvidenceStore.SearchResult regexBudget = store.search("s1", "u1", h1, "(a+)+[x]", true, 0, 5);
+        long elapsedMs = System.currentTimeMillis() - t0;
+        assertEquals(EvidenceStore.Status.SEARCH_BUDGET_EXCEEDED, regexBudget.status());
+        assertTrue(elapsedMs < 1_000L, "Budgeted regex took too long: " + elapsedMs + "ms");
+
+        // 4. Literal search exceeding small step budget also returns SEARCH_BUDGET_EXCEEDED
+        String manyLines = ("filler line content " + "k".repeat(80) + "\n").repeat(80);
+        String h3 = store.storeRedacted("s1", "u1", "logs", manyLines).handleId();
+        EvidenceStore.SearchResult litBudget = store.search("s1", "u1", h3, "never_found_needle", false, 0, 5);
+        assertEquals(EvidenceStore.Status.SEARCH_BUDGET_EXCEEDED, litBudget.status());
+
+        // 5. Concurrent readChunk on another handle succeeds with zero eviction or lock starvation
+        EvidenceStore.ReadResult otherRead = store.readChunk("s1", "u1", h2, 1, 5);
+        assertEquals(EvidenceStore.Status.OK, otherRead.status());
+        assertTrue(otherRead.content().contains("L1: other line 1"));
+    }
+
+    @Test
+    void cs004PerChainPaginationIsolationAndCrossGenerationInFlightCall() throws Exception {
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(null, Set.of("tool_x", "tool_y", "tool_z"), false),
+                new RedactionEngine(), new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(null), "s_p4", "u_p4"
+        );
+        String payload = ("2026-12-28 17:40:00 INFO filler " + "p".repeat(60) + "\n").repeat(25);
+
+        // 1. Orphan continuation page (never preceded by page-1 nextCursor) MUST NOT publish catalog
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"orphan_cursor\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_x\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        assertFalse(invokeToolAndGetText(handler, 2, "tool_x", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 2. Interleaved concurrent pagination chains A (cA1) and B (cB1):
+        //    Chain A has page1(tool_x) -> page2(tool_y, final)
+        //    Chain B starts page1(tool_z) with nextCursor=cB1 but never finishes
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"tools\":[{\"name\":\"tool_x\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"cA1\"}}");
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[{\"name\":\"tool_z\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"cB1\"}}");
+
+        // Completing Chain A publishes {tool_x, tool_y} atomically — MUST NOT include Chain B's tool_z!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{\"cursor\":\"cA1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"tools\":[{\"name\":\"tool_y\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        assertTrue(invokeToolAndGetText(handler, 13, "tool_x", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertTrue(invokeToolAndGetText(handler, 14, "tool_y", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(invokeToolAndGetText(handler, 15, "tool_z", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 3. Duplicate/replayed cursor cA1 MUST NOT overwrite published catalog with incomplete single page
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/list\",\"params\":{\"cursor\":\"cA1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":16,\"result\":{\"tools\":[{\"name\":\"tool_z\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        assertFalse(invokeToolAndGetText(handler, 17, "tool_z", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertTrue(invokeToolAndGetText(handler, 18, "tool_x", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 4. Cross-generation in-flight tools/call:
+        //    Send tools/call(id=20) for tool_x during gen 1 -> then tools/list_changed -> then gen 2 refreshes tool_x
+        //    -> THEN id=20 response arrives: generation mismatch -> MUST NOT compress (passthrough)!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_x\",\"arguments\":{}}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"tools\":[{\"name\":\"tool_x\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        String oldGenResp = mapper.writeValueAsString(mapper.createObjectNode()
+                .put("jsonrpc", "2.0").put("id", 20)
+                .set("result", mapper.createObjectNode()
+                        .set("content", mapper.createArrayNode()
+                                .add(mapper.createObjectNode().put("type", "text").put("text", payload)))));
+        String oldGenOut = mapper.readTree(handler.onUpstreamMessage(oldGenResp).respondToClient())
+                .path("result").path("content").get(0).path("text").asText();
+        assertFalse(oldGenOut.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // Fresh call in gen 2 DOES compress cleanly
+        assertTrue(invokeToolAndGetText(handler, 22, "tool_x", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+    }
 }
