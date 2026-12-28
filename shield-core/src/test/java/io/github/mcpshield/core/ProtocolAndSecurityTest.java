@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -534,5 +537,160 @@ class ProtocolAndSecurityTest {
         assertNull(denied.forwardToUpstream());
         JsonNode err = mapper.readTree(denied.respondToClient());
         assertEquals(-32001, err.path("error").path("code").asInt());
+    }
+
+    @Test
+    void cs003StrictEgressUnclosedPemJsonKeysUninterpretableMetaAndStats(@TempDir Path tmp) throws Exception {
+        RedactionEngine redactor = new RedactionEngine();
+
+        // 1. Unclosed / truncated PEM private key in text MUST fail closed and preserve exact 1-to-1 line count
+        String truncatedPem = "L1 safe\n-----BEGIN RSA PRIVATE KEY-----\nDUMMY_UNCLOSED_PEM_BODY_001\nDUMMY_UNCLOSED_PEM_BODY_002";
+        RedactionEngine.RedactionResult pemRes = redactor.redactText(truncatedPem);
+        assertEquals(4, pemRes.redactedText().split("\n", -1).length);
+        assertFalse(pemRes.redactedText().contains("DUMMY_UNCLOSED_PEM_BODY_001"));
+        assertFalse(pemRes.redactedText().contains("DUMMY_UNCLOSED_PEM_BODY_002"));
+        assertTrue(pemRes.redactedText().contains("[REDACTED:PRIVATE_KEY:LINE_1]"));
+        assertTrue(pemRes.redactedText().contains("[REDACTED:PRIVATE_KEY:LINE_3]"));
+
+        // 2. Expanded synthetic credential markers: standalone JWT, github_pat_, Slack xoxb-, Cookie, X-Api-Key, hyphenated api-key
+        String synthSecrets = String.join("\n",
+                "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkdW1teV91c2VyIn0.DUMMY_JWT_SIGNATURE_0001",
+                "pat=" + "github_" + "pat_" + "DUMMY000000000000000000001",
+                "slack=" + "xox" + "b-" + "0000000000-" + "DUMMYSLACKTOKEN0001",
+                "Cookie: session=DUMMY_COOKIE_VAL_0001",
+                "X-Api-Key: DUMMY_XAPIKEY_VAL_0001",
+                "api-key=DUMMY_HYPHEN_KEY_0001"
+        );
+        String synthRedacted = redactor.redactText(synthSecrets).redactedText();
+        assertFalse(synthRedacted.contains("DUMMY_JWT_SIGNATURE_0001"));
+        assertFalse(synthRedacted.contains("DUMMY000000000000000000001"));
+        assertFalse(synthRedacted.contains("DUMMYSLACKTOKEN0001"));
+        assertFalse(synthRedacted.contains("DUMMY_COOKIE_VAL_0001"));
+        assertFalse(synthRedacted.contains("DUMMY_XAPIKEY_VAL_0001"));
+        assertFalse(synthRedacted.contains("DUMMY_HYPHEN_KEY_0001"));
+
+        // 3. JSON object KEYS carrying synthetic secrets in _meta and tools/list MUST be redacted
+        Path statsFile = tmp.resolve("stats.jsonl");
+        McpProtocolHandler failClosedHandler = new McpProtocolHandler(
+                strictConfig(statsFile, Set.of("get_logs"), true),
+                redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsFile), "s_sec", "u_sec"
+        );
+        failClosedHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        String listOut = failClosedHandler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\",\"inputSchema\":{\"type\":\"object\"}}],\"_meta\":{\"Bearer DUMMY_JSON_KEY_TOKEN_0001\":\"password=DUMMY_JSON_VAL_0001\"}}}"
+        ).respondToClient();
+        assertFalse(listOut.contains("DUMMY_JSON_KEY_TOKEN_0001"));
+        assertFalse(listOut.contains("DUMMY_JSON_VAL_0001"));
+
+        // 4. Uninterpretable top-level metadata on tools/call result: fail-closed (-32010) when enabled, no secret leak
+        failClosedHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{}}}");
+        String rejectedOut = failClosedHandler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Bearer DUMMY_REJECTED_BODY_0001\"}],\"unrecognizedMeta\":{\"k\":\"DUMMY_META_SECRET_0001\"}}}"
+        ).respondToClient();
+        JsonNode rejectedNode = mapper.readTree(rejectedOut);
+        assertEquals(-32010, rejectedNode.path("error").path("code").asInt());
+        assertTrue(rejectedNode.path("error").path("message").asText().contains("RESULT_HAS_EXTRA_METADATA"));
+        assertFalse(rejectedOut.contains("DUMMY_REJECTED_BODY_0001"));
+        assertFalse(rejectedOut.contains("DUMMY_META_SECRET_0001"));
+
+        // 5. Same uninterpretable metadata with failClosedOnUnsupportedContent=false: passthrough (uncompressed) + strictly redacted
+        McpProtocolHandler passthroughHandler = new McpProtocolHandler(
+                strictConfig(statsFile, Set.of("get_logs"), false),
+                redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsFile), "s_sec2", "u_sec"
+        );
+        passthroughHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        passthroughHandler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        passthroughHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{}}}");
+        String passOut = passthroughHandler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Bearer DUMMY_PASS_BODY_0001 " + "x".repeat(700) + "\"}],\"customEnvelopeField\":{\"password=DUMMY_PASS_KEY_0001\":\"sk-DUMMYPASSMETA00000000000001\"}}}"
+        ).respondToClient();
+        assertFalse(passOut.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(passOut.contains("DUMMY_PASS_BODY_0001"));
+        assertFalse(passOut.contains("DUMMY_PASS_KEY_0001"));
+        assertFalse(passOut.contains("sk-DUMMYPASSMETA00000000000001"));
+
+        // 6. stats.jsonl must contain zero synthetic secrets or payload text
+        String statsContent = Files.readString(statsFile);
+        assertFalse(statsContent.isBlank());
+        assertFalse(statsContent.contains("DUMMY_"));
+        assertFalse(statsContent.contains("sk-DUMMY"));
+    }
+
+    @Test
+    void cs004ToolsListChangedInvalidatesCatalogInFlightPaginationAndRemoval() throws Exception {
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(null, Set.of("tool_a", "tool_b", "tool_c"), false),
+                new RedactionEngine(), new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(null), "s_cat", "u_cat"
+        );
+        String bigLog = "2026-12-28 17:00:00 INFO filler " + "a".repeat(60) + "\n";
+        String payload = bigLog.repeat(25); // > 512 bytes
+
+        // 1. Initial tools/list registers tool_a and tool_b (both plain text, no outputSchema)
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"tool_b\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        // Verify tool_a compresses before list_changed
+        String call1 = invokeToolAndGetText(handler, 2, "tool_a", payload);
+        assertTrue(call1.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 2. Client sends an in-flight tools/list (id=10) BEFORE notifications/tools/list_changed arrives
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}");
+        long genBefore = handler.getCatalogGeneration();
+
+        // Upstream emits notifications/tools/list_changed -> MUST immediately invalidate cached contracts
+        String notifOut = handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}").respondToClient();
+        assertNotNull(notifOut);
+        assertTrue(handler.getCatalogGeneration() > genBefore);
+
+        // 3. tools/call immediately after list_changed MUST NOT compress (contract invalidated)
+        String callAfterInvalidation = invokeToolAndGetText(handler, 3, "tool_a", payload);
+        assertFalse(callAfterInvalidation.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 4. Stale in-flight tools/list (id=10) response arrives AFTER list_changed -> MUST NOT repopulate knownTools!
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"tool_b\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        String callAfterStaleList = invokeToolAndGetText(handler, 4, "tool_a", payload);
+        assertFalse(callAfterStaleList.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 5. Fresh 2-page tools/list refresh:
+        //    - Page 1 (id=11, nextCursor="p2"): tool_a now declares outputSchema!
+        //    - Page 2 (id=12, final): tool_c only (tool_b was REMOVED!)
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"outputSchema\":{\"type\":\"object\"},\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}}");
+
+        // Between page 1 and page 2 (incomplete paginated refresh): MUST NOT compress any tool
+        String callMidPagination = invokeToolAndGetText(handler, 5, "tool_a", payload);
+        assertFalse(callMidPagination.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{\"cursor\":\"p2\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"tools\":[{\"name\":\"tool_c\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        // After full paginated refresh completes:
+        // - tool_a MUST NOT compress (now declares outputSchema)
+        String callToolA = invokeToolAndGetText(handler, 6, "tool_a", payload);
+        assertFalse(callToolA.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // - tool_b MUST NOT compress (removed in new catalog!)
+        String callToolB = invokeToolAndGetText(handler, 7, "tool_b", payload);
+        assertFalse(callToolB.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // - tool_c MUST compress (observed in completed new catalog without outputSchema)
+        String callToolC = invokeToolAndGetText(handler, 8, "tool_c", payload);
+        assertTrue(callToolC.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+    }
+
+    private String invokeToolAndGetText(McpProtocolHandler handler, int id, String toolName, String text) throws Exception {
+        handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + toolName + "\",\"arguments\":{}}}"
+        );
+        String resp = mapper.writeValueAsString(mapper.createObjectNode()
+                .put("jsonrpc", "2.0").put("id", id)
+                .set("result", mapper.createObjectNode()
+                        .set("content", mapper.createArrayNode()
+                                .add(mapper.createObjectNode().put("type", "text").put("text", text)))));
+        return mapper.readTree(handler.onUpstreamMessage(resp).respondToClient())
+                .path("result").path("content").get(0).path("text").asText();
     }
 }

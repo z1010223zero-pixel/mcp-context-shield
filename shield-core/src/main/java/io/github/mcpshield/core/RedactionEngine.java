@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -13,8 +14,9 @@ import java.util.regex.Pattern;
 
 /**
  * Deterministic egress redaction engine.
- * Guarantees 1-to-1 line number preservation even when redacting multi-line secrets (e.g. PEM private keys),
- * and provides a stateful streaming line redactor for line-oriented streams such as upstream stderr.
+ * Guarantees 1-to-1 line number preservation even when redacting multi-line secrets (including
+ * complete and unclosed/truncated PEM private keys), recursively redacts BOTH JSON keys and string
+ * values, and provides a stateful streaming line redactor for line-oriented streams such as stderr.
  */
 public final class RedactionEngine {
 
@@ -26,11 +28,20 @@ public final class RedactionEngine {
     private static final Pattern PEM_END_LINE = Pattern.compile("-----END [A-Z0-9 ]*PRIVATE KEY-----");
 
     private static final List<Rule> RULES = List.of(
-            // Multi-line PEM private keys MUST run first and preserve exact newline count.
+            // 1. Complete multi-line PEM private keys MUST run first and preserve exact newline count.
             new Rule(
                     "PRIVATE_KEY",
                     Pattern.compile(
                             "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                            Pattern.MULTILINE
+                    ),
+                    true
+            ),
+            // 2. Unclosed / truncated PEM private key: fail closed to end of text while preserving line count.
+            new Rule(
+                    "PRIVATE_KEY",
+                    Pattern.compile(
+                            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*$",
                             Pattern.MULTILINE
                     ),
                     true
@@ -46,13 +57,28 @@ public final class RedactionEngine {
                     false
             ),
             new Rule(
+                    "JWT_TOKEN",
+                    Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b"),
+                    false
+            ),
+            new Rule(
+                    "HTTP_SECRET_HEADER",
+                    Pattern.compile("(?i)(\\b(?:Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n;]{4,})"),
+                    false
+            ),
+            new Rule(
                     "AWS_ACCESS_KEY",
                     Pattern.compile("\\b(AKIA|ASIA)[0-9A-Z]{16}\\b"),
                     false
             ),
             new Rule(
                     "GITHUB_TOKEN",
-                    Pattern.compile("\\bgh[pousr]_[A-Za-z0-9_]{20,}\\b"),
+                    Pattern.compile("\\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b"),
+                    false
+            ),
+            new Rule(
+                    "SLACK_TOKEN",
+                    Pattern.compile("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b"),
                     false
             ),
             new Rule(
@@ -72,7 +98,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|private_key|client_secret)(\\s*[:=]\\s*['\"]?)(?!\\[REDACTED:)([^\\s'\",;}\\]]{4,})(['\"]?)"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token)(\\s*[:=]\\s*['\"]?)(?!\\[REDACTED:)([^\\s'\",;}\\]]{4,})(['\"]?)"),
                     false
             ),
             new Rule(
@@ -121,18 +147,16 @@ public final class RedactionEngine {
                 return "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
             }
 
-            // First redact any complete single-line PEM blocks + single-line secrets
-            String singlePass = redactText(line).redactedText();
-
-            // Check for an unclosed multi-line PEM BEGIN marker starting on this line
-            Matcher beginMatcher = PEM_BEGIN_LINE.matcher(singlePass);
-            if (beginMatcher.find()) {
-                String prefix = singlePass.substring(0, beginMatcher.start());
+            // Detect an unclosed BEGIN marker BEFORE redactText so we can enter stateful block mode cleanly
+            Matcher beginMatcher = PEM_BEGIN_LINE.matcher(line);
+            if (beginMatcher.find() && !PEM_END_LINE.matcher(line.substring(beginMatcher.end())).find()) {
+                String prefix = redactText(line.substring(0, beginMatcher.start())).redactedText();
                 inPrivateKeyBlock = true;
                 privateKeyLineIndex = 1;
                 return prefix + "[REDACTED:PRIVATE_KEY:LINE_1]";
             }
-            return singlePass;
+
+            return redactText(line).redactedText();
         }
     }
 
@@ -172,7 +196,7 @@ public final class RedactionEngine {
     }
 
     /**
-     * Recursively redacts all string values in a JSON tree (used for unified egress inspection).
+     * Recursively redacts all object keys AND string values in a JSON tree (used for unified egress inspection).
      */
     public int redactJsonTree(JsonNode node) {
         AtomicInteger count = new AtomicInteger(0);
@@ -185,16 +209,26 @@ public final class RedactionEngine {
             return;
         }
         if (node instanceof ObjectNode obj) {
-            for (Map.Entry<String, JsonNode> entry : obj.properties()) {
+            List<Map.Entry<String, JsonNode>> snapshot = new ArrayList<>(obj.properties());
+            for (Map.Entry<String, JsonNode> entry : snapshot) {
+                String origKey = entry.getKey();
                 JsonNode val = entry.getValue();
                 if (val != null && val.isTextual()) {
-                    RedactionResult res = redactText(val.asText());
-                    if (res.redactionCount() > 0) {
-                        count.addAndGet(res.redactionCount());
-                        obj.set(entry.getKey(), TextNode.valueOf(res.redactedText()));
+                    RedactionResult valRes = redactText(val.asText());
+                    if (valRes.redactionCount() > 0) {
+                        count.addAndGet(valRes.redactionCount());
+                        val = TextNode.valueOf(valRes.redactedText());
+                        obj.set(origKey, val);
                     }
                 } else {
                     redactJsonNodeRecursive(val, count);
+                }
+
+                RedactionResult keyRes = redactText(origKey);
+                if (keyRes.redactionCount() > 0) {
+                    count.addAndGet(keyRes.redactionCount());
+                    obj.remove(origKey);
+                    obj.set(keyRes.redactedText(), val);
                 }
             }
         } else if (node instanceof ArrayNode arr) {
@@ -231,7 +265,8 @@ public final class RedactionEngine {
             return preserved.toString();
         }
         return switch (rule.name()) {
-            case "BEARER_TOKEN", "BASIC_AUTH" -> matcher.group(1) + "[REDACTED:" + rule.name() + "]";
+            case "BEARER_TOKEN", "BASIC_AUTH", "HTTP_SECRET_HEADER" ->
+                    matcher.group(1) + "[REDACTED:" + rule.name() + "]";
             case "JDBC_URL_CREDENTIAL", "URI_CREDENTIAL" ->
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]" + matcher.group(3);
             case "KV_SECRET" ->

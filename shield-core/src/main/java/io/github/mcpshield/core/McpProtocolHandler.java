@@ -9,20 +9,24 @@ import io.modelcontextprotocol.spec.ProtocolVersions;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Protocol-strict MCP JSON-RPC 2.0 proxy handler.
  * Enforces:
  * - Same-version in/out (Classic 2025-11-25 or Modern 2026-07-28); NO cross-version translation.
  * - Separate client-initiated vs server-initiated pending ID tables (prevents bidirectional ID collision).
- * - Modern un-discovered tool safety: never compress a tool whose declaration was not observed in tools/list.
- * - Strict single-text contract check (no outputSchema, no structuredContent, no extra item metadata, completed only).
+ * - Catalog generation & full-refresh invalidation on notifications/tools/list_changed (CS-004):
+ *   stale/in-flight/partial/removed tool contracts default to non-compression.
+ * - Strict single-text contract check (no outputSchema, no structuredContent, no extra item or result metadata, completed only).
  * - Strict order: redact FIRST -> summarize/index -> cache; unified full-tree egress redaction across ALL
  *   server->client paths (initialize, server/discover, tools/list, tools/call, requests, notifications, errors).
  */
@@ -30,6 +34,10 @@ public final class McpProtocolHandler {
 
     public static final String PROTOCOL_CLASSIC = ProtocolVersions.MCP_2025_11_25;
     public static final String PROTOCOL_MODERN = "2026-07-28";
+
+    private static final Set<String> ALLOWED_COMPRESSIBLE_RESULT_KEYS = Set.of(
+            "content", "_meta", "isError", "status"
+    );
 
     public record Action(
             String forwardToUpstream,
@@ -44,7 +52,14 @@ public final class McpProtocolHandler {
         }
     }
 
-    private record PendingClientCall(JsonNode idNode, String method, String toolName, long startedNanos) {}
+    private record PendingClientCall(
+            JsonNode idNode,
+            String method,
+            String toolName,
+            long startedNanos,
+            long catalogGeneration,
+            boolean isFirstListPage
+    ) {}
 
     private record ToolMeta(String name, boolean hasOutputSchema) {}
 
@@ -60,8 +75,15 @@ public final class McpProtocolHandler {
     // Separate bidirectional pending tables prevent client/server ID collision!
     private final Map<String, PendingClientCall> clientPending = new ConcurrentHashMap<>();
     private final Map<String, String> serverPending = new ConcurrentHashMap<>();
+
+    // Catalog generation state (synchronized by catalogLock for atomic full-refresh transitions)
+    private final Object catalogLock = new Object();
+    private final AtomicLong catalogGeneration = new AtomicLong(1L);
     private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
     private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
+    private long stagedCatalogGeneration = -1L;
+    private final Map<String, ToolMeta> stagedTools = new HashMap<>();
+    private final Set<String> stagedUpstreamToolNames = new HashSet<>();
 
     private volatile String detectedProtocol = "unknown";
     private volatile String readChunkToolName;
@@ -97,6 +119,10 @@ public final class McpProtocolHandler {
 
     public String getSearchToolName() {
         return searchToolName;
+    }
+
+    public long getCatalogGeneration() {
+        return catalogGeneration.get();
     }
 
     public Action onClientMessage(String rawJson) {
@@ -150,17 +176,28 @@ public final class McpProtocolHandler {
 
             // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
             if (!config.isExecutionAllowed(toolName)) {
-                stats.record(sessionId, detectedProtocol, toolName, "EXECUTION_DENIED",
+                stats.record(sessionId, detectedProtocol, redactor.redactLine(toolName), "EXECUTION_DENIED",
                         0, 0, 0, 0, 0, 0L);
                 return Action.toClient(errorJson(idNode, -32001,
                         "Execution denied by policy for tool: " + toolName));
             }
 
-            clientPending.put(idKey, new PendingClientCall(idNode.deepCopy(), method, toolName, System.nanoTime()));
+            clientPending.put(idKey, new PendingClientCall(
+                    idNode.deepCopy(), method, toolName, System.nanoTime(), catalogGeneration.get(), false
+            ));
             return Action.toUpstream(rawJson);
         }
 
-        clientPending.put(idKey, new PendingClientCall(idNode.deepCopy(), method, "", System.nanoTime()));
+        boolean isFirstListPage = false;
+        if ("tools/list".equals(method)) {
+            JsonNode params = obj.get("params");
+            JsonNode cursor = params != null ? params.get("cursor") : null;
+            isFirstListPage = (cursor == null || cursor.isNull() || cursor.asText("").isEmpty());
+        }
+
+        clientPending.put(idKey, new PendingClientCall(
+                idNode.deepCopy(), method, "", System.nanoTime(), catalogGeneration.get(), isFirstListPage
+        ));
         return Action.toUpstream(rawJson);
     }
 
@@ -187,6 +224,10 @@ public final class McpProtocolHandler {
 
         // Server -> Client NOTIFICATION
         if (hasMethod) {
+            String notifMethod = obj.get("method").asText();
+            if ("notifications/tools/list_changed".equals(notifMethod)) {
+                invalidateToolCatalog();
+            }
             return finalizeClientEgress(obj, rawJson, false);
         }
 
@@ -205,7 +246,7 @@ public final class McpProtocolHandler {
         if (obj.has("error") && obj.get("error").isObject()) {
             int redactions = redactor.redactJsonTree(obj);
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
-            stats.record(sessionId, detectedProtocol, pending.toolName(), "UPSTREAM_ERROR",
+            stats.record(sessionId, detectedProtocol, redactor.redactLine(pending.toolName()), "UPSTREAM_ERROR",
                     rawJson.length(), rawJson.length(), 0, 0, redactions, ms);
             return Action.toClient(toJson(obj));
         }
@@ -224,7 +265,7 @@ public final class McpProtocolHandler {
         }
 
         if ("tools/list".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
-            return handleToolsListResponse(obj, resultObj);
+            return handleToolsListResponse(obj, resultObj, pending);
         }
 
         if ("tools/call".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
@@ -232,6 +273,21 @@ public final class McpProtocolHandler {
         }
 
         return finalizeClientEgress(obj, rawJson, false);
+    }
+
+    /**
+     * Immediately invalidates all cached tool contracts when upstream signals tools/list_changed.
+     * Any in-flight tools/list from an older generation will be ignored for contract caching, and
+     * any tools/call prior to a full refreshed tools/list defaults to non-compression.
+     */
+    private void invalidateToolCatalog() {
+        synchronized (catalogLock) {
+            catalogGeneration.incrementAndGet();
+            knownTools.clear();
+            stagedTools.clear();
+            stagedUpstreamToolNames.clear();
+            stagedCatalogGeneration = -1L;
+        }
     }
 
     /**
@@ -247,7 +303,7 @@ public final class McpProtocolHandler {
                 continue;
             }
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
-            stats.record(sessionId, detectedProtocol, pending.toolName(), "UPSTREAM_EXITED_PENDING",
+            stats.record(sessionId, detectedProtocol, redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
                     0, 0, 0, 0, 0, ms);
             errors.add(errorJson(
                     pending.idNode(),
@@ -261,8 +317,7 @@ public final class McpProtocolHandler {
 
     /**
      * Unified egress inspection gate for all server->client JSON-RPC objects.
-     * In strictMode, recursively redacts every textual node in the entire envelope (handshake,
-     * discovery, tool catalog descriptions/schemas, requests, notifications, results, and metadata).
+     * In strictMode, recursively redacts every textual node AND object key in the entire envelope.
      */
     private Action finalizeClientEgress(ObjectNode envelope, String originalRawJson, boolean mutated) {
         int redactions = 0;
@@ -315,25 +370,44 @@ public final class McpProtocolHandler {
         }
     }
 
-    private Action handleToolsListResponse(ObjectNode envelope, ObjectNode resultObj) {
+    private Action handleToolsListResponse(ObjectNode envelope, ObjectNode resultObj, PendingClientCall pending) {
         JsonNode toolsNode = resultObj.get("tools");
         if (toolsNode instanceof ArrayNode toolsArr) {
-            for (JsonNode tool : toolsArr) {
-                if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
-                    String name = tool.get("name").asText();
-                    boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
-                    knownTools.put(name, new ToolMeta(name, hasOutputSchema));
-                    observedUpstreamToolNames.add(name);
-                }
-            }
-
-            // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)
             boolean hasMorePages = resultObj.has("nextCursor") && !resultObj.get("nextCursor").isNull()
                     && !resultObj.get("nextCursor").asText().isEmpty();
-            if (!hasMorePages) {
-                resolveVirtualToolCollision();
-                toolsArr.add(buildReadChunkSchema());
-                toolsArr.add(buildSearchSchema());
+
+            synchronized (catalogLock) {
+                long currentGen = catalogGeneration.get();
+                if (pending.catalogGeneration() == currentGen) {
+                    // Start a clean staging pass on a new generation or fresh page-1 request
+                    if (stagedCatalogGeneration != currentGen || pending.isFirstListPage()) {
+                        stagedTools.clear();
+                        stagedUpstreamToolNames.clear();
+                        stagedCatalogGeneration = currentGen;
+                    }
+                    for (JsonNode tool : toolsArr) {
+                        if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
+                            String name = tool.get("name").asText();
+                            boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
+                            stagedTools.put(name, new ToolMeta(name, hasOutputSchema));
+                            stagedUpstreamToolNames.add(name);
+                        }
+                    }
+
+                    // Commit atomically ONLY when the full paginated catalog completes
+                    if (!hasMorePages) {
+                        knownTools.clear();
+                        knownTools.putAll(stagedTools);
+                        observedUpstreamToolNames.clear();
+                        observedUpstreamToolNames.addAll(stagedUpstreamToolNames);
+                        resolveVirtualToolCollision();
+                    }
+                }
+                // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)
+                if (!hasMorePages) {
+                    toolsArr.add(buildReadChunkSchema());
+                    toolsArr.add(buildSearchSchema());
+                }
             }
         }
         return finalizeClientEgress(envelope, null, true);
@@ -357,6 +431,7 @@ public final class McpProtocolHandler {
     private String handleToolCallResponse(ObjectNode envelope, ObjectNode resultObj, PendingClientCall pending) {
         long latencyMs = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
         String toolName = pending.toolName();
+        String safeToolName = redactor.redactLine(toolName);
 
         // Always scrub _meta on egress
         int metaRedactions = 0;
@@ -370,7 +445,7 @@ public final class McpProtocolHandler {
         // Modern non-completed states (e.g. input_required / elicitation): never compress!
         if (isNonCompletedModernResult(resultObj)) {
             int r = metaRedactions + (config.strictMode() ? redactor.redactJsonTree(envelope) : 0);
-            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_NON_COMPLETED",
+            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_NON_COMPLETED",
                     0, 0, 0, 0, r, latencyMs);
             return toJson(envelope);
         }
@@ -382,13 +457,13 @@ public final class McpProtocolHandler {
                     && config.isCompressionAllowed(toolName)
                     && !"TOOL_NOT_IN_COMPRESS_ALLOWLIST".equals(contractViolation)
                     && !"TOOL_DECLARATION_UNOBSERVED".equals(contractViolation)) {
-                stats.record(sessionId, detectedProtocol, toolName, "STRICT_REJECT_" + contractViolation,
+                stats.record(sessionId, detectedProtocol, safeToolName, "STRICT_REJECT_" + contractViolation,
                         0, 0, 0, 0, metaRedactions, latencyMs);
                 return errorJson(envelope.get("id"), -32010,
                         "Strict mode rejected unsupported content contract (" + contractViolation + ") for tool: " + toolName);
             }
             int bodyRedactions = config.strictMode() ? redactor.redactJsonTree(envelope) : 0;
-            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_" + contractViolation,
+            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_" + contractViolation,
                     0, 0, 0, 0, metaRedactions + bodyRedactions, latencyMs);
             return toJson(envelope);
         }
@@ -414,7 +489,7 @@ public final class McpProtocolHandler {
                 totalRedactions += redactor.redactJsonTree(envelope);
             }
             int tok = StatsLogger.estimateTokens(scrubbedText);
-            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_BELOW_THRESHOLD",
+            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_BELOW_THRESHOLD",
                     rawBytes, scrubbedBytes, tok, tok, totalRedactions, latencyMs);
             return toJson(envelope);
         }
@@ -433,7 +508,7 @@ public final class McpProtocolHandler {
 
         int outBytes = summary.getBytes(StandardCharsets.UTF_8).length;
         String actionLabel = handleId != null ? "COMPRESSED" : "COMPRESSED_OVER_CAPACITY";
-        stats.record(sessionId, detectedProtocol, toolName, actionLabel,
+        stats.record(sessionId, detectedProtocol, safeToolName, actionLabel,
                 rawBytes, outBytes,
                 StatsLogger.estimateTokens(scrubbedText),
                 StatsLogger.estimateTokens(summary),
@@ -450,7 +525,7 @@ public final class McpProtocolHandler {
         }
         ToolMeta meta = knownTools.get(toolName);
         if (meta == null) {
-            // Modern clients may invoke tools without calling tools/list first: never assume no outputSchema!
+            // Unobserved, invalidated by tools/list_changed, incomplete pagination, or removed tool: never compress!
             return "TOOL_DECLARATION_UNOBSERVED";
         }
         if (meta.hasOutputSchema()) {
@@ -461,6 +536,14 @@ public final class McpProtocolHandler {
         }
         if (resultObj.has("structuredContent") && !resultObj.get("structuredContent").isNull()) {
             return "HAS_STRUCTURED_CONTENT";
+        }
+        // Reject uninterpretable / unknown top-level metadata fields on resultObj
+        Iterator<String> resultKeys = resultObj.fieldNames();
+        while (resultKeys.hasNext()) {
+            String key = resultKeys.next();
+            if (!ALLOWED_COMPRESSIBLE_RESULT_KEYS.contains(key)) {
+                return "RESULT_HAS_EXTRA_METADATA";
+            }
         }
         JsonNode content = resultObj.get("content");
         if (!(content instanceof ArrayNode arr) || arr.size() != 1) {
