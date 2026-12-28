@@ -18,7 +18,9 @@ import java.io.PrintStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,7 +45,7 @@ public final class StdioProxyRunner {
     public static final int DEFAULT_MAX_STDERR_LINE_CHARS = 65_536;    // 64 KiB chars
     private static final long DEFAULT_GRACE_SHUTDOWN_MS = 2_000L;
     private static final long DEFAULT_FORCE_SHUTDOWN_MS = 2_000L;
-    private static final int MAX_CONCURRENT_VIRTUAL_TOOLS = 16;
+    public static final int DEFAULT_MAX_CONCURRENT_VIRTUAL_TOOLS = 4;
 
     private final ShieldConfig config;
     private final List<String> upstreamCommand;
@@ -55,6 +57,8 @@ public final class StdioProxyRunner {
     private final int maxStderrLineChars;
     private final long searchStepBudget;
     private final long searchTimeoutMs;
+    private final int maxConcurrentVirtualTools;
+    private final Consumer<McpProtocolHandler.VirtualToolDispatch> virtualToolExecutionHook;
 
     record BoundedLine(String content, boolean oversized, boolean unterminatedOverflow, long totalCharsRead) {}
 
@@ -151,6 +155,15 @@ public final class StdioProxyRunner {
 
     StdioProxyRunner(ShieldConfig config, List<String> upstreamCommand, long graceShutdownMs, long forceShutdownMs,
                      int maxFrameChars, int maxStderrLineChars, long searchStepBudget, long searchTimeoutMs) {
+        this(config, upstreamCommand, graceShutdownMs, forceShutdownMs,
+                maxFrameChars, maxStderrLineChars, searchStepBudget, searchTimeoutMs,
+                DEFAULT_MAX_CONCURRENT_VIRTUAL_TOOLS, null);
+    }
+
+    StdioProxyRunner(ShieldConfig config, List<String> upstreamCommand, long graceShutdownMs, long forceShutdownMs,
+                     int maxFrameChars, int maxStderrLineChars, long searchStepBudget, long searchTimeoutMs,
+                     int maxConcurrentVirtualTools,
+                     Consumer<McpProtocolHandler.VirtualToolDispatch> virtualToolExecutionHook) {
         this.config = config;
         this.upstreamCommand = List.copyOf(upstreamCommand);
         this.sessionId = "sess_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
@@ -161,6 +174,8 @@ public final class StdioProxyRunner {
         this.maxStderrLineChars = Math.max(64, maxStderrLineChars);
         this.searchStepBudget = Math.max(256L, searchStepBudget);
         this.searchTimeoutMs = Math.max(10L, searchTimeoutMs);
+        this.maxConcurrentVirtualTools = Math.max(1, maxConcurrentVirtualTools);
+        this.virtualToolExecutionHook = virtualToolExecutionHook;
     }
 
     public int run(InputStream clientIn, OutputStream clientOut, PrintStream proxyErr) throws Exception {
@@ -190,18 +205,18 @@ public final class StdioProxyRunner {
         AtomicBoolean clientEof = new AtomicBoolean(false);
         AtomicBoolean closing = new AtomicBoolean(false);
         AtomicBoolean upstreamOversizedFrame = new AtomicBoolean(false);
-        ExecutorService virtualToolExecutor = Executors.newFixedThreadPool(4, Thread.ofVirtual().name("mcp-shield-vtool-", 0).factory());
-        Semaphore virtualToolPermits = new Semaphore(MAX_CONCURRENT_VIRTUAL_TOOLS);
+        AtomicBoolean clientOversizedFrame = new AtomicBoolean(false);
+        ExecutorService virtualToolExecutor = Executors.newFixedThreadPool(
+                maxConcurrentVirtualTools, Thread.ofVirtual().name("mcp-shield-vtool-", 0).factory()
+        );
+        Semaphore virtualToolPermits = new Semaphore(maxConcurrentVirtualTools);
 
-        long clientDrainCap = Math.max((long) maxFrameChars * 4L, 1024L);
-        long stderrDrainCap = Math.max((long) maxStderrLineChars * 4L, 1024L);
-
-        // 1. Upstream stderr -> Bounded incremental reader -> Stateful cross-line redactor -> Proxy stderr
+        // 1. Upstream stderr -> Bounded incremental reader (stop immediately on overflow!) -> Stateful cross-line redactor -> Proxy stderr
         Thread stderrPump = Thread.ofVirtual().name("mcp-shield-stderr").start(() -> {
             try (BufferedReader errReader = new BufferedReader(
                     new InputStreamReader(upstream.getErrorStream(), StandardCharsets.UTF_8))) {
                 BoundedLine bounded;
-                while ((bounded = readLineBounded(errReader, maxStderrLineChars, false, stderrDrainCap)) != null) {
+                while ((bounded = readLineBounded(errReader, maxStderrLineChars, true, maxStderrLineChars + 1L)) != null) {
                     String scrubbed = stderrRedactor.redactStreamLine(bounded.content());
                     if (bounded.oversized()) {
                         proxyErr.println("[upstream-stderr] " + scrubbed
@@ -259,25 +274,23 @@ public final class StdioProxyRunner {
             }
         });
 
-        // 3. Client stdin -> Bounded incremental reader -> ProtocolHandler -> Upstream stdin / Concurrent Virtual Tools
+        // 3. Client stdin -> Bounded incremental reader (stop immediately on overflow!) -> ProtocolHandler -> Upstream stdin / Concurrent Virtual Tools
         Thread clientInPump = Thread.ofVirtual().name("mcp-shield-client-in").start(() -> {
             try (BufferedReader clientReader = new BufferedReader(
                     new InputStreamReader(clientIn, StandardCharsets.UTF_8))) {
                 BoundedLine bounded;
-                while (!closing.get() && (bounded = readLineBounded(clientReader, maxFrameChars, false, clientDrainCap)) != null) {
+                while (!closing.get() && (bounded = readLineBounded(clientReader, maxFrameChars, true, maxFrameChars + 1L)) != null) {
                     if (bounded.oversized()) {
-                        proxyErr.println("[mcp-shield] Rejected oversized client frame ("
-                                + bounded.totalCharsRead() + " > " + maxFrameChars + " chars)");
+                        // Stop immediately during read (even without '\n' or EOF); reject and close session deterministically
+                        clientOversizedFrame.set(true);
+                        proxyErr.println("[mcp-shield] Rejected oversized client frame during read ("
+                                + bounded.totalCharsRead() + " > " + maxFrameChars
+                                + " chars); closing session cleanly without waiting for newline");
                         String errJson = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,"
                                 + "\"message\":\"Client request frame exceeded maximum allowed size ("
                                 + maxFrameChars + " chars)\"}}";
                         writeLine(clientWriter, clientWriteLock, errJson);
-                        if (bounded.unterminatedOverflow()) {
-                            // Unterminated oversized stream lost frame framing -> close session cleanly
-                            proxyErr.println("[mcp-shield] Closing session after unterminated oversized client stream");
-                            break;
-                        }
-                        continue;
+                        break;
                     }
                     String line = bounded.content();
                     if (line.isBlank()) {
@@ -287,15 +300,22 @@ public final class StdioProxyRunner {
                         proxyErr.println("[mcp-shield] Upstream process exited unexpectedly (code=" + upstream.exitValue() + ")");
                         break;
                     }
-                    // Dispatch local virtual tool calls concurrently so heavy searches never block reads on other handles
-                    if (handler.isVirtualToolCall(line) && virtualToolPermits.tryAcquire()) {
-                        final String virtualReq = line;
+                    // Atomic receive-time virtual tool routing (CS-007) with explicit bounded concurrency & saturation error (CS-005)
+                    Optional<McpProtocolHandler.VirtualToolDispatch> virtualOpt = handler.prepareVirtualToolCall(line);
+                    if (virtualOpt.isPresent()) {
+                        McpProtocolHandler.VirtualToolDispatch dispatch = virtualOpt.get();
+                        if (!virtualToolPermits.tryAcquire()) {
+                            writeLine(clientWriter, clientWriteLock,
+                                    handler.virtualToolSaturatedError(dispatch.idNode(), maxConcurrentVirtualTools));
+                            continue;
+                        }
                         virtualToolExecutor.execute(() -> {
                             try {
-                                McpProtocolHandler.Action action = handler.onClientMessage(virtualReq);
-                                if (action.respondToClient() != null) {
-                                    writeLine(clientWriter, clientWriteLock, action.respondToClient());
+                                if (virtualToolExecutionHook != null) {
+                                    virtualToolExecutionHook.accept(dispatch);
                                 }
+                                String respJson = handler.executeVirtualTool(dispatch);
+                                writeLine(clientWriter, clientWriteLock, respJson);
                             } catch (IOException ignored) {
                             } finally {
                                 virtualToolPermits.release();
@@ -368,7 +388,9 @@ public final class StdioProxyRunner {
             // Emit clear JSON-RPC errors for any still-pending client calls (never auto-retry)
             String reason = upstreamOversizedFrame.get()
                     ? "upstream_frame_exceeded_limit=" + maxFrameChars
-                    : "exitCode=" + exitCode;
+                    : (clientOversizedFrame.get()
+                        ? "client_frame_exceeded_limit=" + maxFrameChars
+                        : "exitCode=" + exitCode);
             List<String> pendingErrors = handler.failAllPendingClientCalls(reason);
             for (String errJson : pendingErrors) {
                 try {

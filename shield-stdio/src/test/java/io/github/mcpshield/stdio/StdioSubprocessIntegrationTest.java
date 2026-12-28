@@ -403,11 +403,9 @@ class StdioSubprocessIntegrationTest {
                     sys.stdout.flush()
                 """;
 
-        // Send: 1) normal initialize, 2) oversized client frame (> 512 chars), 3) normal tools/call triggering oversized upstream frame
-        String oversizedClientLine = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{\"pad\":\"" + "A".repeat(1200) + "\"}}";
+        // Send: 1) normal initialize, 2) normal tools/call triggering oversized upstream frame (> 512 chars)
         String clientInput = String.join("\n",
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}",
-                oversizedClientLine,
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}"
         ) + "\n";
 
@@ -427,11 +425,9 @@ class StdioSubprocessIntegrationTest {
         pipeWrite.close();
 
         String[] outLines = clientOut.toString(StandardCharsets.UTF_8).trim().split("\n");
-        assertTrue(outLines.length >= 3, "Expected init + oversized client error + pending call error, got: " + outLines.length);
+        assertTrue(outLines.length >= 2, "Expected init + pending call error, got: " + outLines.length);
 
-        // Verify all 3 responses (order between local -32600 rejection and upstream init reply may interleave)
         boolean sawInitResp = false;
-        boolean sawClientOversizedErr = false;
         boolean sawPendingUpstreamOversizedErr = false;
         for (String l : outLines) {
             JsonNode n = mapper.readTree(l);
@@ -439,16 +435,12 @@ class StdioSubprocessIntegrationTest {
                 sawInitResp = true;
             }
             int code = n.path("error").path("code").asInt(0);
-            if (code == -32600 && n.path("error").path("message").asText().contains("exceeded maximum allowed size")) {
-                sawClientOversizedErr = true;
-            }
             if (code == -32099 && n.path("id").asInt(-1) == 2
                     && n.path("error").path("message").asText().contains("upstream_frame_exceeded_limit=512")) {
                 sawPendingUpstreamOversizedErr = true;
             }
         }
         assertTrue(sawInitResp, "Expected successful initialize response id=1");
-        assertTrue(sawClientOversizedErr, "Expected -32600 error for oversized client frame");
         assertTrue(sawPendingUpstreamOversizedErr, "Expected -32099 error for pending call id=2 on oversized upstream frame");
 
         // 3. Oversized stderr line was truncated during read and redacted (zero secret leak from prefix or tail)
@@ -636,5 +628,384 @@ class StdioSubprocessIntegrationTest {
         }
         assertTrue(sawInit, "Expected CRLF initialize response id=1");
         assertTrue(sawPendingErr, "Expected -32099 pending call error for unterminated oversized upstream frame");
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs006UnterminatedOversizedClientFrameResolvesPendingCallsWithoutWaitingForNewline() throws Exception {
+        String slowServerPy = """
+                import sys, json, time
+                call_count = 0
+                sys.stderr.write("ERR Bearer DUMMY_CLIENT_OVER_STDERR_1 " + ("x" * 300) + "\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}) + "\\n")
+                        sys.stdout.flush()
+                    elif method == "tools/call":
+                        call_count += 1
+                        sys.stderr.write(f"UPSTREAM_CALL_COUNT={call_count}\\n")
+                        sys.stderr.flush()
+                        # Keep call pending while client sends an unterminated oversized frame
+                        time.sleep(60)
+                """;
+
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite, 16384);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        // Client sends init + pending tools/call + notifications/cancelled + UNTERMINATED oversized frame (NO newline, stdin kept open!)
+        String clientPayload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\r\n"
+                + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}\r\n"
+                + "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":999}}\r\n"
+                + "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"pad\":\"" + "A".repeat(700);
+        pipeWrite.write(clientPayload.getBytes(StandardCharsets.UTF_8));
+        pipeWrite.flush();
+        // Deliberately DO NOT close pipeWrite and DO NOT write newline!
+
+        long t0 = System.currentTimeMillis();
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", slowServerPy), 250L, 250L, 512, 128
+        );
+        runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        long elapsedMs = System.currentTimeMillis() - t0;
+        pipeWrite.close();
+
+        assertTrue(elapsedMs < 4_000L, "Proxy hung waiting for client newline/EOF: " + elapsedMs + "ms");
+        String[] outLines = clientOut.toString(StandardCharsets.UTF_8).trim().split("\n");
+        boolean sawClientOversized = false;
+        boolean sawPendingFailed = false;
+        for (String l : outLines) {
+            if (l.isBlank()) continue;
+            JsonNode n = mapper.readTree(l);
+            int code = n.path("error").path("code").asInt(0);
+            if (code == -32600 && n.path("error").path("message").asText().contains("exceeded maximum allowed size")) {
+                sawClientOversized = true;
+            }
+            if (code == -32099 && n.path("id").asInt(-1) == 2
+                    && n.path("error").path("message").asText().contains("client_frame_exceeded_limit=512")) {
+                sawPendingFailed = true;
+            }
+        }
+        assertTrue(sawClientOversized, "Expected immediate -32600 on unterminated oversized client frame");
+        assertTrue(sawPendingFailed, "Expected -32099 resolution for pending call id=2");
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertFalse(errText.contains("DUMMY_CLIENT_OVER_STDERR_1"));
+        assertTrue(errText.contains("truncated oversized stderr line"));
+        assertFalse(errText.contains("UPSTREAM_CALL_COUNT=2"), "Upstream must never be retried");
+    }
+
+    @Test
+    @Timeout(value = 12, unit = TimeUnit.SECONDS)
+    void cs005RealStdioControlledBarrierOverlapAndSaturation() throws Exception {
+        String serverPy = """
+                import sys, json
+                call_count = 0
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+                    if method == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}
+                    elif method == "tools/list":
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "fetch_jvm_log", "inputSchema": {"type": "object"}}]}}
+                    elif method == "tools/call":
+                        call_count += 1
+                        which = (params.get("arguments") or {}).get("which", "a")
+                        lines = ["2026-12-28 18:00:00 INFO pad " + ("p" * 40) for _ in range(25)]
+                        lines.append("Caused by: java.net.SocketTimeoutException: handle-" + which + "-hit")
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "\\n".join(lines)}]}}
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                sys.stderr.write(f"UPSTREAM_CALL_COUNT={call_count}\\n")
+                sys.stderr.flush()
+                """;
+
+        // Part A: Controlled barrier proves id=6 (read_chunk on hB) returns BEFORE paused id=5 (search on hA) finishes!
+        java.util.concurrent.CountDownLatch searchEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseSearch = new java.util.concurrent.CountDownLatch(1);
+
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite, 16384);
+        PipedOutputStream clientOutPipe = new PipedOutputStream();
+        PipedInputStream clientOutRead = new PipedInputStream(clientOutPipe, 16384);
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy),
+                400L, 400L, StdioProxyRunner.DEFAULT_MAX_FRAME_CHARS, StdioProxyRunner.DEFAULT_MAX_STDERR_LINE_CHARS,
+                10_000L, 2_000L, 2,
+                dispatch -> {
+                    if (dispatch.idNode().asInt(-1) == 5) {
+                        searchEntered.countDown();
+                        try {
+                            releaseSearch.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+        );
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                assertEquals(0, runner.run(clientIn, clientOutPipe, new PrintStream(proxyErr, true, StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            } finally {
+                try { clientOutPipe.close(); } catch (Exception ignored) {}
+            }
+        });
+
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(clientOutRead, StandardCharsets.UTF_8))) {
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            mapper.readTree(reader.readLine());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            mapper.readTree(reader.readLine());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{\"which\":\"a\"}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            String sumA = mapper.readTree(reader.readLine()).path("result").path("content").get(0).path("text").asText();
+            String hA = sumA.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow().substring("handle_id: ".length()).trim();
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{\"which\":\"b\"}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            String sumB = mapper.readTree(reader.readLine()).path("result").path("content").get(0).path("text").asText();
+            String hB = sumB.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow().substring("handle_id: ".length()).trim();
+
+            // Start id=5 (search on hA) and wait until it is actively paused inside the virtual worker
+            pipeWrite.write(("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_search_output\",\"arguments\":{\"handle_id\":\"" + hA + "\",\"query\":\"handle-a-hit\"}}}\n").getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            assertTrue(searchEntered.await(3, TimeUnit.SECONDS), "Search worker did not enter barrier");
+
+            // While id=5 is STILL paused, send id=6 (read_chunk on hB) and verify it returns FIRST!
+            pipeWrite.write(("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + hB + "\",\"start_line\":26,\"limit\":2}}}\n").getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+
+            JsonNode firstResp = mapper.readTree(reader.readLine());
+            assertEquals(6, firstResp.get("id").asInt(), "read_chunk on hB MUST return while search on hA is still paused");
+            assertTrue(firstResp.path("result").path("content").get(0).path("text").asText().contains("handle-b-hit"));
+
+            // Now release id=5 and verify it completes cleanly
+            releaseSearch.countDown();
+            JsonNode secondResp = mapper.readTree(reader.readLine());
+            assertEquals(5, secondResp.get("id").asInt());
+            assertTrue(secondResp.path("result").path("content").get(0).path("text").asText().contains("handle-a-hit"));
+
+            pipeWrite.close();
+        }
+        proxyThread.join(5_000L);
+        assertFalse(proxyThread.isAlive());
+        assertTrue(proxyErr.toString(StandardCharsets.UTF_8).contains("UPSTREAM_CALL_COUNT=2"));
+
+        // Part B: Bounded saturation contract (maxConcurrentVirtualTools=1 -> 2nd concurrent virtual call gets immediate -32029)
+        java.util.concurrent.CountDownLatch satEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch satRelease = new java.util.concurrent.CountDownLatch(1);
+        PipedOutputStream satInWrite = new PipedOutputStream();
+        PipedInputStream satIn = new PipedInputStream(satInWrite, 16384);
+        PipedOutputStream satOutPipe = new PipedOutputStream();
+        PipedInputStream satOutRead = new PipedInputStream(satOutPipe, 16384);
+        ByteArrayOutputStream satErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner satRunner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy),
+                400L, 400L, StdioProxyRunner.DEFAULT_MAX_FRAME_CHARS, StdioProxyRunner.DEFAULT_MAX_STDERR_LINE_CHARS,
+                10_000L, 2_000L, 1,
+                dispatch -> {
+                    if (dispatch.idNode().asInt(-1) == 10) {
+                        satEntered.countDown();
+                        try {
+                            satRelease.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+        );
+        Thread satThread = Thread.ofVirtual().start(() -> {
+            try {
+                assertEquals(0, satRunner.run(satIn, satOutPipe, new PrintStream(satErr, true, StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            } finally {
+                try { satOutPipe.close(); } catch (Exception ignored) {}
+            }
+        });
+
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(satOutRead, StandardCharsets.UTF_8))) {
+            satInWrite.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            satInWrite.flush();
+            mapper.readTree(reader.readLine());
+
+            satInWrite.write("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"missing\",\"start_line\":1,\"limit\":2}}}\n".getBytes(StandardCharsets.UTF_8));
+            satInWrite.flush();
+            assertTrue(satEntered.await(3, TimeUnit.SECONDS));
+
+            // Concurrency limit = 1 is now saturated; id=11 MUST immediately receive -32029 without blocking or hitting upstream
+            satInWrite.write("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"missing\",\"start_line\":1,\"limit\":2}}}\n".getBytes(StandardCharsets.UTF_8));
+            satInWrite.flush();
+
+            JsonNode satResp = mapper.readTree(reader.readLine());
+            assertEquals(11, satResp.get("id").asInt());
+            assertEquals(-32029, satResp.path("error").path("code").asInt());
+            assertTrue(satResp.path("error").path("message").asText().contains("max=1"));
+
+            satRelease.countDown();
+            JsonNode id10Resp = mapper.readTree(reader.readLine());
+            assertEquals(10, id10Resp.get("id").asInt());
+            satInWrite.close();
+        }
+        satThread.join(5_000L);
+        assertFalse(satThread.isAlive());
+        assertTrue(satErr.toString(StandardCharsets.UTF_8).contains("UPSTREAM_CALL_COUNT=0"));
+    }
+
+    @Test
+    @Timeout(value = 12, unit = TimeUnit.SECONDS)
+    void cs007InFlightVirtualToolAcrossCatalogCollisionRefreshDeliversExactlyOneResponse() throws Exception {
+        String collisionServerPy = """
+                import sys, json
+                list_count = 0
+                collision_calls = 0
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+                    if method == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "capabilities": {}}}
+                    elif method == "tools/list":
+                        list_count += 1
+                        if list_count == 1:
+                            tools = [{"name": "fetch_jvm_log", "inputSchema": {"type": "object"}}]
+                        else:
+                            # Second tools/list introduces an upstream tool named shield_read_chunk -> forces rename!
+                            tools = [
+                                {"name": "fetch_jvm_log", "inputSchema": {"type": "object"}},
+                                {"name": "shield_read_chunk", "inputSchema": {"type": "object"}}
+                            ]
+                        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
+                    elif method == "tools/call":
+                        tname = params.get("name", "")
+                        if tname == "fetch_jvm_log":
+                            lines = ["2026-12-28 18:00:00 INFO pad " + ("p" * 40) for _ in range(25)]
+                            lines.append("Caused by: java.lang.IllegalStateException: cs007-evidence-line")
+                            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "\\n".join(lines)}]}}
+                        elif tname == "shield_read_chunk":
+                            collision_calls += 1
+                            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"UPSTREAM_COLLISION_TOOL_CALLED={collision_calls}"}]}}
+                        else:
+                            continue
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                sys.stderr.write(f"COLLISION_CALLS={collision_calls}\\n")
+                sys.stderr.flush()
+                """;
+
+        java.util.concurrent.CountDownLatch vtoolEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch vtoolRelease = new java.util.concurrent.CountDownLatch(1);
+
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite, 16384);
+        PipedOutputStream clientOutPipe = new PipedOutputStream();
+        PipedInputStream clientOutRead = new PipedInputStream(clientOutPipe, 16384);
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", collisionServerPy),
+                400L, 400L, StdioProxyRunner.DEFAULT_MAX_FRAME_CHARS, StdioProxyRunner.DEFAULT_MAX_STDERR_LINE_CHARS,
+                10_000L, 2_000L, 2,
+                dispatch -> {
+                    if (dispatch.idNode().asInt(-1) == 5) {
+                        vtoolEntered.countDown();
+                        try {
+                            vtoolRelease.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+        );
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                assertEquals(0, runner.run(clientIn, clientOutPipe, new PrintStream(proxyErr, true, StandardCharsets.UTF_8)));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            } finally {
+                try { clientOutPipe.close(); } catch (Exception ignored) {}
+            }
+        });
+
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(clientOutRead, StandardCharsets.UTF_8))) {
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            mapper.readTree(reader.readLine());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            mapper.readTree(reader.readLine());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            String sum = mapper.readTree(reader.readLine()).path("result").path("content").get(0).path("text").asText();
+            String handleId = sum.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow().substring("handle_id: ".length()).trim();
+
+            // 1. Send virtual shield_read_chunk (id=5) and pause it mid-flight BEFORE catalog collision refresh
+            pipeWrite.write(("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":26,\"limit\":2}}}\n").getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            assertTrue(vtoolEntered.await(3, TimeUnit.SECONDS));
+
+            // 2. While id=5 is paused in-flight, refresh tools/list (id=6) -> upstream now defines shield_read_chunk, renaming local virtual tool to mcp_shield_v1_read_chunk!
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode list2 = mapper.readTree(reader.readLine());
+            assertEquals(6, list2.get("id").asInt());
+            assertTrue(list2.toString().contains("mcp_shield_v1_read_chunk"));
+
+            // 3. Release id=5 -> MUST still deliver exactly ONE local response with id=5 (never silently dropped or forwarded to upstream!)
+            vtoolRelease.countDown();
+            JsonNode id5Resp = mapper.readTree(reader.readLine());
+            assertEquals(5, id5Resp.get("id").asInt());
+            assertTrue(id5Resp.path("result").path("content").get(0).path("text").asText().contains("cs007-evidence-line"));
+
+            // 4. Post-refresh shield_read_chunk (id=7) MUST forward ONCE to upstream
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode id7Resp = mapper.readTree(reader.readLine());
+            assertEquals(7, id7Resp.get("id").asInt());
+            assertTrue(id7Resp.path("result").path("content").get(0).path("text").asText().contains("UPSTREAM_COLLISION_TOOL_CALLED=1"));
+
+            // 5. Post-refresh mcp_shield_v1_read_chunk (id=8) MUST execute locally without calling upstream
+            pipeWrite.write(("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mcp_shield_v1_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":26,\"limit\":2}}}\n").getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode id8Resp = mapper.readTree(reader.readLine());
+            assertEquals(8, id8Resp.get("id").asInt());
+            assertTrue(id8Resp.path("result").path("content").get(0).path("text").asText().contains("cs007-evidence-line"));
+
+            pipeWrite.close();
+        }
+        proxyThread.join(5_000L);
+        assertFalse(proxyThread.isAlive());
+        assertTrue(proxyErr.toString(StandardCharsets.UTF_8).contains("COLLISION_CALLS=1"));
     }
 }

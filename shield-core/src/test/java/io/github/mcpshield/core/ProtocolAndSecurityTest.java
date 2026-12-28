@@ -1007,4 +1007,142 @@ class ProtocolAndSecurityTest {
         assertTrue(invokeToolAndGetText(handler, 22, "tool_a", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
         assertTrue(invokeToolAndGetText(handler, 23, "tool_c", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
     }
+
+    @Test
+    void cs003CompositeTextFormsAndAllLocalErrorOutputsRedactedPreservingContentAndLines(@TempDir Path tmp) throws Exception {
+        Path statsPath = tmp.resolve("cs003-local-errors.jsonl");
+        ShieldConfig cfg = new ShieldConfig(
+                true, true, 128,
+                Set.of(), Set.of("deny_Bearer DUMMY_DENY_TOOL_999"),
+                Set.of("fetch_jvm_log", "strict_Bearer DUMMY_STRICT_TOOL_999"),
+                "shield_", 900L, 1024 * 1024L,
+                List.of("com.erp."), statsPath.toString()
+        );
+        RedactionEngine redactor = new RedactionEngine();
+        EvidenceStore store = new EvidenceStore(900L, 1024 * 1024L);
+        StatsLogger stats = new StatsLogger(statsPath);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, redactor, store, new JvmLogCompressor(cfg.businessPackagePrefixes()), stats, "s-cs003-err", "up-1"
+        );
+
+        // 1. Composite text forms: URL query params preserving '&page=2', custom Authorization header, JSON array under sensitive key, unclosed PEM + stack trace
+        String compositeText = String.join("\n",
+                "L1 request url=https://example.invalid/orders?api_key=DUMMY_QKEY_001&token=DUMMY_QTOK_002&page=2",
+                "L2 Authorization: ApiKey DUMMY_CUSTOM_AUTH_003",
+                "L3 Caused by: java.lang.IllegalStateException: normal business detail preserved",
+                "L4 \tat com.erp.order.OrderService.submit(OrderService.java:88)",
+                "L5 -----BEGIN PRIVATE KEY-----",
+                "L6 DUMMY_UNCLOSED_PEM_BODY_004"
+        );
+        RedactionEngine.RedactionResult res = redactor.redactText(compositeText);
+        assertFalse(res.redactedText().contains("DUMMY_QKEY_001"));
+        assertFalse(res.redactedText().contains("DUMMY_QTOK_002"));
+        assertFalse(res.redactedText().contains("DUMMY_CUSTOM_AUTH_003"));
+        assertFalse(res.redactedText().contains("DUMMY_UNCLOSED_PEM_BODY_004"));
+        assertTrue(res.redactedText().contains("&page=2"), "Non-secret query parameter must be preserved");
+        assertTrue(res.redactedText().contains("OrderService.java:88"));
+        assertEquals(6, res.redactedText().split("\n", -1).length, "Exact 1-to-1 line count must be preserved");
+
+        // JSON array under sensitive key
+        var tree = mapper.readTree("{\"authorization\":[\"DUMMY_ARR_AUTH_004\",\"DUMMY_ARR_AUTH_005\"],\"status\":\"ok\"}");
+        assertTrue(redactor.redactJsonTree(tree) >= 2);
+        String scrubbedJson = mapper.writeValueAsString(tree);
+        assertFalse(scrubbedJson.contains("DUMMY_ARR_AUTH_004"));
+        assertFalse(scrubbedJson.contains("DUMMY_ARR_AUTH_005"));
+        assertTrue(scrubbedJson.contains("\"status\":\"ok\""));
+
+        // 2. Local error outputs: EXECUTION_DENIED, STRICT_REJECT, UPSTREAM_EXITED_PENDING, READ_DENIED, SEARCH_DENIED, SATURATED
+        String denyResp = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"deny_Bearer DUMMY_DENY_TOOL_999\",\"arguments\":{}}}"
+        ).respondToClient();
+        assertFalse(denyResp.contains("DUMMY_DENY_TOOL_999"));
+        assertTrue(denyResp.contains("-32001"));
+
+        // Observe strict tool in catalog, then return structuredContent -> failClosed local STRICT_REJECT error
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"strict_Bearer DUMMY_STRICT_TOOL_999\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"strict_Bearer DUMMY_STRICT_TOOL_999\",\"arguments\":{}}}");
+        String strictRejectResp = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"structuredContent\":{\"k\":\"v\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+        ).respondToClient();
+        assertFalse(strictRejectResp.contains("DUMMY_STRICT_TOOL_999"));
+        assertTrue(strictRejectResp.contains("-32010"));
+
+        // Pending call failed with synthetic secret in reason
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}");
+        List<String> pendingErrs = handler.failAllPendingClientCalls("exit password=DUMMY_EXIT_REASON_999");
+        assertEquals(1, pendingErrs.size());
+        assertFalse(pendingErrs.get(0).contains("DUMMY_EXIT_REASON_999"));
+
+        // Virtual read/search not-found errors with synthetic secret in handle_id
+        String readErr = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"Bearer DUMMY_HANDLE_READ_999\",\"start_line\":1,\"limit\":5}}}"
+        ).respondToClient();
+        assertFalse(readErr.contains("DUMMY_HANDLE_READ_999"));
+
+        String searchErr = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_search_output\",\"arguments\":{\"handle_id\":\"Bearer DUMMY_HANDLE_SEARCH_999\",\"query\":\"err\"}}}"
+        ).respondToClient();
+        assertFalse(searchErr.contains("DUMMY_HANDLE_SEARCH_999"));
+
+        // Saturation error
+        String satErr = handler.virtualToolSaturatedError(mapper.readTree("7"), 4);
+        assertTrue(satErr.contains("-32029"));
+
+        // Stats log must contain zero synthetic secrets
+        String statsContent = Files.readString(statsPath);
+        assertFalse(statsContent.contains("DUMMY_DENY_TOOL_999"));
+        assertFalse(statsContent.contains("DUMMY_STRICT_TOOL_999"));
+        assertFalse(statsContent.contains("DUMMY_EXIT_REASON_999"));
+        assertFalse(statsContent.contains("DUMMY_HANDLE_READ_999"));
+        assertFalse(statsContent.contains("DUMMY_HANDLE_SEARCH_999"));
+    }
+
+    @Test
+    void cs004InFlightCursorReemissionAndSingleUseClaimRefusesPublish() throws Exception {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 128,
+                Set.of(), Set.of(), Set.of("fetch_jvm_log"),
+                "shield_", 900L, 1024 * 1024L,
+                List.of("com.erp."), null
+        );
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(900L, 1024 * 1024L),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null), "s-cs004-inflight", "up-1"
+        );
+
+        // 1. Chain A page 1 emits nextCursor="C_REUSE"
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_a\"}],\"nextCursor\":\"C_REUSE\"}}");
+
+        // 2. Client sends continuation reqA2(cursor="C_REUSE") -> claims Chain A (now IN-FLIGHT!)
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_REUSE\"}}");
+
+        // 3. Duplicate continuation reqDup(cursor="C_REUSE") while reqA2 is in-flight -> single-use claim refuses!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_REUSE\"}}");
+
+        // 4. Chain B page 1 ALSO emits nextCursor="C_REUSE" while reqA2 is still IN-FLIGHT -> invalidates BOTH Chain A and Chain B!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[{\"name\":\"tool_b\"}],\"nextCursor\":\"C_REUSE\"}}");
+
+        // 5. reqA2 and reqDup finish with fetch_jvm_log -> NEITHER may publish because C_REUSE became ambiguous while in-flight!
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"fetch_jvm_log\"}]}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"fetch_jvm_log\"}]}}");
+
+        // Verify catalog was NOT published -> tools/call MUST NOT compress
+        String bigLog = "2026-12-28 INFO line\n".repeat(40);
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}");
+        String resp5 = handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + bigLog.replace("\n", "\\n") + "\"}]}}").respondToClient();
+        assertFalse(resp5.contains("handle_id: "), "Ambiguous in-flight cursor chain must NOT publish catalog");
+
+        // 6. Clean sequential pagination with fresh cursor still publishes normally
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"tools\":[{\"name\":\"other_tool\"}],\"nextCursor\":\"C_CLEAN_2\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_CLEAN_2\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"fetch_jvm_log\"}]}}");
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}");
+        String resp8 = handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + bigLog.replace("\n", "\\n") + "\"}]}}").respondToClient();
+        assertTrue(resp8.contains("handle_id: "), "Clean sequential chain should publish normally");
+    }
 }

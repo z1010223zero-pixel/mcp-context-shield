@@ -69,7 +69,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "HTTP_SECRET_HEADER",
-                    Pattern.compile("(?i)(\\b(?:Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n]{4,})"),
+                    Pattern.compile("(?i)(\\b(?:Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n]{4,})"),
                     false
             ),
             new Rule(
@@ -104,7 +104,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token)(\\s*[:=]\\s*['\"]?)(?!\\[REDACTED:)([^\\s'\",;}\\]]{4,})(['\"]?)"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*['\"]?)(?!\\[REDACTED:|(?:null|true|false|none)(?:[\\s'\",;}\\]&]|$))([^\\s'\",;}\\]&]{4,})(['\"]?)"),
                     false
             ),
             new Rule(
@@ -206,11 +206,11 @@ public final class RedactionEngine {
      */
     public int redactJsonTree(JsonNode node) {
         AtomicInteger count = new AtomicInteger(0);
-        redactJsonNodeRecursive(node, count);
+        redactJsonNodeRecursive(node, count, false);
         return count.get();
     }
 
-    private void redactJsonNodeRecursive(JsonNode node, AtomicInteger count) {
+    private void redactJsonNodeRecursive(JsonNode node, AtomicInteger count, boolean parentKeySensitive) {
         if (node == null) {
             return;
         }
@@ -219,9 +219,10 @@ public final class RedactionEngine {
             for (Map.Entry<String, JsonNode> entry : snapshot) {
                 String origKey = entry.getKey();
                 JsonNode val = entry.getValue();
+                boolean keySensitive = parentKeySensitive || SENSITIVE_JSON_KEY.matcher(origKey).matches();
                 if (val != null && val.isTextual()) {
                     String rawVal = val.asText();
-                    if (SENSITIVE_JSON_KEY.matcher(origKey).matches()
+                    if (keySensitive
                             && !rawVal.isEmpty()
                             && !rawVal.startsWith("[REDACTED:")) {
                         count.incrementAndGet();
@@ -236,7 +237,7 @@ public final class RedactionEngine {
                         }
                     }
                 } else {
-                    redactJsonNodeRecursive(val, count);
+                    redactJsonNodeRecursive(val, count, keySensitive);
                 }
 
                 RedactionResult keyRes = redactText(origKey);
@@ -250,13 +251,19 @@ public final class RedactionEngine {
             for (int i = 0; i < arr.size(); i++) {
                 JsonNode val = arr.get(i);
                 if (val != null && val.isTextual()) {
-                    RedactionResult res = redactText(val.asText());
-                    if (res.redactionCount() > 0) {
-                        count.addAndGet(res.redactionCount());
-                        arr.set(i, TextNode.valueOf(res.redactedText()));
+                    String rawVal = val.asText();
+                    if (parentKeySensitive && !rawVal.isEmpty() && !rawVal.startsWith("[REDACTED:")) {
+                        count.incrementAndGet();
+                        arr.set(i, TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]"));
+                    } else {
+                        RedactionResult res = redactText(rawVal);
+                        if (res.redactionCount() > 0) {
+                            count.addAndGet(res.redactionCount());
+                            arr.set(i, TextNode.valueOf(res.redactedText()));
+                        }
                     }
                 } else {
-                    redactJsonNodeRecursive(val, count);
+                    redactJsonNodeRecursive(val, count, parentKeySensitive);
                 }
             }
         }

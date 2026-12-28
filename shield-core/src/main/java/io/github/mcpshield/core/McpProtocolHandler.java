@@ -15,6 +15,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -66,11 +67,29 @@ public final class McpProtocolHandler {
             PaginationChain boundPaginationChain
     ) {}
 
+    public enum VirtualToolKind {
+        READ_CHUNK,
+        SEARCH_OUTPUT
+    }
+
+    /**
+     * Receive-time frozen local virtual tool dispatch (CS-007).
+     * Once accepted, execution is pinned to the local virtual tool and never silently dropped
+     * or re-routed to upstream even if a concurrent tools/list refresh renames virtual tools.
+     */
+    public record VirtualToolDispatch(
+            JsonNode idNode,
+            VirtualToolKind kind,
+            String boundToolName,
+            JsonNode params
+    ) {}
+
     private static final class PaginationChain {
         final long chainId;
         final long generation;
         final Map<String, ToolMeta> tools = new HashMap<>();
         final Set<String> upstreamNames = new HashSet<>();
+        boolean invalidated = false;
 
         PaginationChain(long chainId, long generation) {
             this.chainId = chainId;
@@ -98,6 +117,7 @@ public final class McpProtocolHandler {
     private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
     private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
     private final Map<String, PaginationChain> activePaginationChains = new HashMap<>();
+    private final Map<String, PaginationChain> inFlightCursorOwners = new HashMap<>();
     private final Set<String> ambiguousCursors = new HashSet<>();
 
     private volatile String detectedProtocol = "unknown";
@@ -141,30 +161,63 @@ public final class McpProtocolHandler {
     }
 
     /**
-     * Lightweight read-only check so the stdio runner can dispatch local virtual tool calls
-     * concurrently without blocking upstream forwarding or other evidence handles.
+     * Atomic receive-time check & binding for local virtual tool calls (CS-007).
+     * Snapshots the active virtual tool name under catalogLock so the dispatched task always
+     * executes locally with its matching JSON-RPC id even across a concurrent catalog collision rename.
      */
-    public boolean isVirtualToolCall(String rawJson) {
+    public Optional<VirtualToolDispatch> prepareVirtualToolCall(String rawJson) {
         try {
             JsonNode root = mapper.readTree(rawJson);
             if (!(root instanceof ObjectNode obj)) {
-                return false;
+                return Optional.empty();
             }
             if (!obj.has("id") || obj.get("id").isNull()) {
-                return false;
+                return Optional.empty();
             }
             if (!obj.has("method") || !"tools/call".equals(obj.get("method").asText())) {
-                return false;
+                return Optional.empty();
             }
             JsonNode params = obj.get("params");
             if (params == null || !params.has("name") || !params.get("name").isTextual()) {
-                return false;
+                return Optional.empty();
             }
             String toolName = params.get("name").asText();
-            return toolName.equals(readChunkToolName) || toolName.equals(searchToolName);
+            VirtualToolKind kind;
+            synchronized (catalogLock) {
+                if (toolName.equals(readChunkToolName)) {
+                    kind = VirtualToolKind.READ_CHUNK;
+                } else if (toolName.equals(searchToolName)) {
+                    kind = VirtualToolKind.SEARCH_OUTPUT;
+                } else {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(new VirtualToolDispatch(
+                    obj.get("id").deepCopy(), kind, toolName, params.deepCopy()
+            ));
         } catch (Exception e) {
-            return false;
+            return Optional.empty();
         }
+    }
+
+    /**
+     * Executes a receive-time-bound local virtual tool call deterministically without re-routing.
+     */
+    public String executeVirtualTool(VirtualToolDispatch dispatch) {
+        return switch (dispatch.kind()) {
+            case READ_CHUNK -> handleVirtualReadChunk(dispatch.idNode(), dispatch.params(), dispatch.boundToolName());
+            case SEARCH_OUTPUT -> handleVirtualSearch(dispatch.idNode(), dispatch.params(), dispatch.boundToolName());
+        };
+    }
+
+    /**
+     * Explicit bounded saturation response when all concurrent virtual-tool worker permits are busy (CS-005).
+     */
+    public String virtualToolSaturatedError(JsonNode idNode, int maxConcurrent) {
+        stats.record(sessionId, safeProtocol(), "virtual_tool", "VIRTUAL_TOOL_SATURATED",
+                0, 0, 0, 0, 0, 0L);
+        return errorJson(idNode, -32029,
+                "Virtual tool concurrency limit reached (max=" + maxConcurrent + "); retry later");
     }
 
     private String safeProtocol() {
@@ -212,12 +265,20 @@ public final class McpProtocolHandler {
             String toolName = (params != null && params.has("name") && params.get("name").isTextual())
                     ? params.get("name").asText() : "";
 
-            // Handle local virtual tools without ever touching upstream
-            if (toolName.equals(readChunkToolName)) {
-                return Action.toClient(handleVirtualReadChunk(idNode, params));
+            // Handle local virtual tools atomically under catalogLock without ever touching upstream
+            VirtualToolKind localKind = null;
+            synchronized (catalogLock) {
+                if (toolName.equals(readChunkToolName)) {
+                    localKind = VirtualToolKind.READ_CHUNK;
+                } else if (toolName.equals(searchToolName)) {
+                    localKind = VirtualToolKind.SEARCH_OUTPUT;
+                }
             }
-            if (toolName.equals(searchToolName)) {
-                return Action.toClient(handleVirtualSearch(idNode, params));
+            if (localKind == VirtualToolKind.READ_CHUNK) {
+                return Action.toClient(handleVirtualReadChunk(idNode, params, toolName));
+            }
+            if (localKind == VirtualToolKind.SEARCH_OUTPUT) {
+                return Action.toClient(handleVirtualSearch(idNode, params, toolName));
             }
 
             // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
@@ -256,8 +317,12 @@ public final class McpProtocolHandler {
                     // Fresh page-1 starts its own uniquely identified chain at send time
                     boundChain = new PaginationChain(nextChainId.getAndIncrement(), sendGen);
                 } else if (!ambiguousCursors.contains(requestCursor)) {
-                    // Continuation MUST claim an already-active chain at SEND TIME (single-use)
-                    boundChain = activePaginationChains.remove(requestCursor);
+                    // Continuation MUST claim an already-active chain at SEND TIME (strict single-use)
+                    PaginationChain claimed = activePaginationChains.remove(requestCursor);
+                    if (claimed != null && !claimed.invalidated) {
+                        boundChain = claimed;
+                        inFlightCursorOwners.put(requestCursor, claimed);
+                    }
                 }
             }
         } else {
@@ -354,6 +419,7 @@ public final class McpProtocolHandler {
             catalogGeneration.incrementAndGet();
             knownTools.clear();
             activePaginationChains.clear();
+            inFlightCursorOwners.clear();
             ambiguousCursors.clear();
         }
     }
@@ -449,7 +515,14 @@ public final class McpProtocolHandler {
             synchronized (catalogLock) {
                 long currentGen = catalogGeneration.get();
                 PaginationChain chain = pending.boundPaginationChain();
-                if (pending.catalogGeneration() == currentGen && chain != null && chain.generation == currentGen) {
+                if (pending.listRequestCursor() != null
+                        && inFlightCursorOwners.get(pending.listRequestCursor()) == chain) {
+                    inFlightCursorOwners.remove(pending.listRequestCursor());
+                }
+                if (pending.catalogGeneration() == currentGen
+                        && chain != null
+                        && chain.generation == currentGen
+                        && !chain.invalidated) {
                     for (JsonNode tool : toolsArr) {
                         if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
                             String name = tool.get("name").asText();
@@ -464,15 +537,25 @@ public final class McpProtocolHandler {
                         if (activePaginationChains.size() > 64) {
                             activePaginationChains.clear();
                         }
-                        if (ambiguousCursors.contains(nextCursor) || activePaginationChains.containsKey(nextCursor)) {
-                            // Cursor ambiguity across concurrent chains -> conservatively invalidate both
-                            activePaginationChains.remove(nextCursor);
+                        if (ambiguousCursors.contains(nextCursor)
+                                || activePaginationChains.containsKey(nextCursor)
+                                || inFlightCursorOwners.containsKey(nextCursor)) {
+                            // Cursor ambiguity across active OR in-flight chains -> conservatively invalidate all
+                            chain.invalidated = true;
+                            PaginationChain existingActive = activePaginationChains.remove(nextCursor);
+                            if (existingActive != null) {
+                                existingActive.invalidated = true;
+                            }
+                            PaginationChain existingInFlight = inFlightCursorOwners.get(nextCursor);
+                            if (existingInFlight != null) {
+                                existingInFlight.invalidated = true;
+                            }
                             ambiguousCursors.add(nextCursor);
                         } else {
                             activePaginationChains.put(nextCursor, chain);
                         }
                     } else {
-                        // Atomically publish ONLY a verified complete send-time-bound chain
+                        // Atomically publish ONLY a verified, non-invalidated complete send-time-bound chain
                         knownTools.clear();
                         knownTools.putAll(chain.tools);
                         observedUpstreamToolNames.clear();
@@ -666,7 +749,7 @@ public final class McpProtocolHandler {
         return resultObj.has("elicitation") || resultObj.has("inputRequired");
     }
 
-    private String handleVirtualReadChunk(JsonNode idNode, JsonNode params) {
+    private String handleVirtualReadChunk(JsonNode idNode, JsonNode params, String boundToolName) {
         long start = System.nanoTime();
         JsonNode args = params != null ? params.get("arguments") : null;
         String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
@@ -676,7 +759,7 @@ public final class McpProtocolHandler {
         EvidenceStore.ReadResult res = store.readChunk(sessionId, upstreamId, handleId, startLine, limit);
         long ms = (System.nanoTime() - start) / 1_000_000L;
         if (res.status() != EvidenceStore.Status.OK) {
-            stats.record(sessionId, safeProtocol(), readChunkToolName, "READ_DENIED_" + res.status().name(),
+            stats.record(sessionId, safeProtocol(), redactor.redactLine(boundToolName), "READ_DENIED_" + res.status().name(),
                     0, 0, 0, 0, 0, ms);
             return toolTextResponse(idNode, redactor.redactText("[" + res.status().name() + "] " + res.message()).redactedText(), true);
         }
@@ -685,7 +768,7 @@ public final class McpProtocolHandler {
         // Defense-in-depth egress check on virtual tool output
         RedactionEngine.RedactionResult checked = redactor.redactText(body);
         int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
-        stats.record(sessionId, safeProtocol(), readChunkToolName, "VIRTUAL_READ_CHUNK",
+        stats.record(sessionId, safeProtocol(), redactor.redactLine(boundToolName), "VIRTUAL_READ_CHUNK",
                 outBytes, outBytes,
                 StatsLogger.estimateTokens(checked.redactedText()),
                 StatsLogger.estimateTokens(checked.redactedText()),
@@ -693,7 +776,7 @@ public final class McpProtocolHandler {
         return toolTextResponse(idNode, checked.redactedText(), false);
     }
 
-    private String handleVirtualSearch(JsonNode idNode, JsonNode params) {
+    private String handleVirtualSearch(JsonNode idNode, JsonNode params, String boundToolName) {
         long start = System.nanoTime();
         JsonNode args = params != null ? params.get("arguments") : null;
         String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
@@ -705,7 +788,7 @@ public final class McpProtocolHandler {
         EvidenceStore.SearchResult res = store.search(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches);
         long ms = (System.nanoTime() - start) / 1_000_000L;
         if (res.status() != EvidenceStore.Status.OK) {
-            stats.record(sessionId, safeProtocol(), searchToolName, "SEARCH_DENIED_" + res.status().name(),
+            stats.record(sessionId, safeProtocol(), redactor.redactLine(boundToolName), "SEARCH_DENIED_" + res.status().name(),
                     0, 0, 0, 0, 0, ms);
             return toolTextResponse(idNode, redactor.redactText("[" + res.status().name() + "] " + res.message()).redactedText(), true);
         }
@@ -719,7 +802,7 @@ public final class McpProtocolHandler {
         }
         RedactionEngine.RedactionResult checked = redactor.redactText(sb.toString());
         int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
-        stats.record(sessionId, safeProtocol(), searchToolName, "VIRTUAL_SEARCH",
+        stats.record(sessionId, safeProtocol(), redactor.redactLine(boundToolName), "VIRTUAL_SEARCH",
                 outBytes, outBytes,
                 StatsLogger.estimateTokens(checked.redactedText()),
                 StatsLogger.estimateTokens(checked.redactedText()),
