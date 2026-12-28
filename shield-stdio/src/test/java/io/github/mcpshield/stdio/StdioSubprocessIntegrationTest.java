@@ -1008,4 +1008,84 @@ class StdioSubprocessIntegrationTest {
         assertFalse(proxyThread.isAlive());
         assertTrue(proxyErr.toString(StandardCharsets.UTF_8).contains("COLLISION_CALLS=1"));
     }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs006OversizedStderrDropsRemainderAsSingleLogicalLineAndRecoversNextRealLine() throws Exception {
+        // 1. Oversized stderr line (> 128 chars) with synthetic secrets in prefix, straddling 128-char boundary, and in tail,
+        //    followed immediately by a real next stderr line containing another synthetic secret.
+        String serverPy = """
+                import sys, json
+                prefix = "ERR Bearer DUMMY_STDERR_PRE_001 " + ("a" * 85) + "Bearer DUMMY_STDERR_STRADDLE_002"
+                tail = ("b" * 300) + " password=DUMMY_STDERR_TAIL_003"
+                sys.stderr.write(prefix + tail + "\\n")
+                sys.stderr.write("NEXT_REAL_DIAG_OK Bearer DUMMY_NEXT_LINE_SECRET_999\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 2048, 128
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        assertEquals(0, code);
+
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertFalse(errText.contains("DUMMY_STDERR_PRE_001"));
+        assertFalse(errText.contains("DUMMY_STDERR_STRADDLE_002"));
+        assertFalse(errText.contains("DUMMY_STDERR_TAIL_003"));
+        assertFalse(errText.contains("DUMMY_NEXT_LINE_SECRET_999"));
+
+        // Exactly ONE [upstream-stderr] line for the oversized logical line (no split tail fragments!)
+        // PLUS ONE [upstream-stderr] line for the cleanly recovered next real line.
+        List<String> upstreamStderrLines = errText.lines()
+                .filter(l -> l.startsWith("[upstream-stderr] "))
+                .toList();
+        assertEquals(2, upstreamStderrLines.size(), "Expected exactly 2 logical stderr lines, got: " + upstreamStderrLines);
+        assertTrue(upstreamStderrLines.get(0).contains("[truncated oversized stderr line:"));
+        assertTrue(upstreamStderrLines.get(1).contains("NEXT_REAL_DIAG_OK"));
+        assertTrue(upstreamStderrLines.get(1).contains("[REDACTED:BEARER_TOKEN]"));
+
+        // 2. Unterminated stderr flood without newline hits bounded drain cap cleanly without hanging
+        String floodServerPy = """
+                import sys, json
+                sys.stderr.write("FLOOD Bearer DUMMY_FLOOD_SECRET_001 " + ("f" * 25000))
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+        ByteArrayInputStream floodIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream floodOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream floodErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner floodRunner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", floodServerPy), 400L, 400L, 2048, 128
+        );
+        int floodCode = floodRunner.run(floodIn, floodOut, new PrintStream(floodErr, true, StandardCharsets.UTF_8));
+        assertEquals(0, floodCode);
+        String floodErrText = floodErr.toString(StandardCharsets.UTF_8);
+        assertFalse(floodErrText.contains("DUMMY_FLOOD_SECRET_001"));
+        assertTrue(floodErrText.contains("[truncated unterminated oversized stderr line after"));
+    }
 }

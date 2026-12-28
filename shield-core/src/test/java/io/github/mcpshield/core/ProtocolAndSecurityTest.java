@@ -1145,4 +1145,95 @@ class ProtocolAndSecurityTest {
         String resp8 = handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + bigLog.replace("\n", "\\n") + "\"}]}}").respondToClient();
         assertTrue(resp8.contains("handle_id: "), "Clean sequential chain should publish normally");
     }
+
+    @Test
+    void cs003ComplexFreeTextBoundariesPositiveAndNegativeControlsPreservingLines(@TempDir Path tmp) throws Exception {
+        Path statsPath = tmp.resolve("cs003-complex-boundaries.jsonl");
+        RedactionEngine redactor = new RedactionEngine();
+        ShieldConfig cfg = strictConfig(statsPath, Set.of("get_logs"), false);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsPath), "s-cs003-bnd", "u-1"
+        );
+
+        String sample = String.join("\n",
+                "L1 cfg password=\"DUMMY PASS WITH SPACES 123\" ok=true",
+                "L2 cfg secret='DUMMY;KEY,456' env=staging",
+                "L3 trace (api_key=DUMMY_PAREN_123) <token=DUMMY_ANGLE_456> normal=keep",
+                "L4 negative controls: password=null token=false secret=none api_key=empty",
+                "L5 -----BEGIN PGP PRIVATE KEY BLOCK-----",
+                "L6 DUMMY_PGP_BODY_LINE_789",
+                "L7 -----END PGP PRIVATE KEY BLOCK-----",
+                "L8 \tat com.erp.billing.InvoiceService.issue(InvoiceService.java:142)"
+        );
+
+        RedactionEngine.RedactionResult res = redactor.redactText(sample);
+        String out = res.redactedText();
+        assertFalse(out.contains("DUMMY PASS WITH SPACES 123"));
+        assertFalse(out.contains("DUMMY;KEY,456"));
+        assertFalse(out.contains("DUMMY_PAREN_123"));
+        assertFalse(out.contains("DUMMY_ANGLE_456"));
+        assertFalse(out.contains("DUMMY_PGP_BODY_LINE_789"));
+
+        // Positive preservation of surrounding punctuation, negative controls, stack frame, and 1-to-1 line count
+        assertTrue(out.contains("ok=true"));
+        assertTrue(out.contains("env=staging"));
+        assertTrue(out.contains(") <"), "Closing ')' and '<' delimiter must be preserved");
+        assertTrue(out.contains("> normal=keep"), "Closing '>' and trailing normal text must be preserved");
+        assertTrue(out.contains("password=null token=false secret=none api_key=empty"), "Negative controls must remain unredacted");
+        assertTrue(out.contains("L5 [REDACTED:PRIVATE_KEY:LINE_1]") || out.contains("[REDACTED:PRIVATE_KEY:LINE_1]"));
+        assertTrue(out.contains("InvoiceService.java:142"));
+        assertEquals(8, out.split("\n", -1).length, "Exact 1-to-1 line count must be preserved");
+
+        // Verify full protocol egress also scrubs quoted/bracketed/PGP secrets cleanly
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        String egress = invokeToolAndGetText(handler, 2, "get_logs", sample);
+        assertFalse(egress.contains("DUMMY PASS WITH SPACES 123"));
+        assertFalse(egress.contains("DUMMY;KEY,456"));
+        assertFalse(egress.contains("DUMMY_PAREN_123"));
+        assertFalse(egress.contains("DUMMY_ANGLE_456"));
+        assertFalse(egress.contains("DUMMY_PGP_BODY_LINE_789"));
+        assertTrue(egress.contains("password=null token=false secret=none api_key=empty"));
+        assertTrue(egress.contains("InvoiceService.java:142"));
+    }
+
+    @Test
+    void cs004FailedOrMalformedContinuationReleasesInFlightCursorForCleanRecovery() throws Exception {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 128,
+                Set.of(), Set.of(), Set.of("fetch_jvm_log"),
+                "shield_", 900L, 1024 * 1024L,
+                List.of("com.erp."), null
+        );
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(900L, 1024 * 1024L),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null), "s-cs004-err", "up-1"
+        );
+        String bigLog = "2026-12-28 INFO filler line\n".repeat(40);
+
+        // 1. Continuation fails with JSON-RPC error -> MUST release in-flight cursor "C_RECOVER"
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_a\"}],\"nextCursor\":\"C_RECOVER\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_RECOVER\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"transient upstream failure\"}}");
+
+        // 2. Subsequent legitimate pagination reusing "C_RECOVER" fails with malformed non-array tools -> MUST also release
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"tool_a\"}],\"nextCursor\":\"C_RECOVER\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_RECOVER\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":\"not_an_array\"}}");
+
+        // 3. Subsequent legitimate sequential pagination reusing "C_RECOVER" MUST NOT be falsely marked ambiguous and MUST publish!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[{\"name\":\"tool_a\"}],\"nextCursor\":\"C_RECOVER\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_RECOVER\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"tools\":[{\"name\":\"fetch_jvm_log\"}]}}");
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}");
+        String resp7 = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" + bigLog.replace("\n", "\\n") + "\"}]}}"
+        ).respondToClient();
+        assertTrue(resp7.contains("handle_id: "), "Recovered pagination chain reusing C_RECOVER after error/malformed response must publish");
+    }
 }

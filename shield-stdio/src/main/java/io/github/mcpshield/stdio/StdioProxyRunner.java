@@ -211,13 +211,23 @@ public final class StdioProxyRunner {
         );
         Semaphore virtualToolPermits = new Semaphore(maxConcurrentVirtualTools);
 
-        // 1. Upstream stderr -> Bounded incremental reader (stop immediately on overflow!) -> Stateful cross-line redactor -> Proxy stderr
+        long stderrDrainCap = Math.max((long) maxStderrLineChars * 16L, 16_384L);
+
+        // 1. Upstream stderr -> Bounded logical-line reader -> Stateful cross-line redactor -> Proxy stderr
+        // Oversized stderr lines drop their remainder in O(1) memory until newline (never emitted as separate lines),
+        // cleanly recovering the next real line; unterminated floods exceeding stderrDrainCap stop reading safely.
         Thread stderrPump = Thread.ofVirtual().name("mcp-shield-stderr").start(() -> {
             try (BufferedReader errReader = new BufferedReader(
                     new InputStreamReader(upstream.getErrorStream(), StandardCharsets.UTF_8))) {
                 BoundedLine bounded;
-                while ((bounded = readLineBounded(errReader, maxStderrLineChars, true, maxStderrLineChars + 1L)) != null) {
+                while ((bounded = readLineBounded(errReader, maxStderrLineChars, false, stderrDrainCap)) != null) {
                     String scrubbed = stderrRedactor.redactStreamLine(bounded.content());
+                    if (bounded.unterminatedOverflow()) {
+                        proxyErr.println("[upstream-stderr] " + scrubbed
+                                + " [truncated unterminated oversized stderr line after "
+                                + bounded.totalCharsRead() + " chars; suppressing further stderr]");
+                        break;
+                    }
                     if (bounded.oversized()) {
                         proxyErr.println("[upstream-stderr] " + scrubbed
                                 + " [truncated oversized stderr line: " + bounded.totalCharsRead() + " chars]");

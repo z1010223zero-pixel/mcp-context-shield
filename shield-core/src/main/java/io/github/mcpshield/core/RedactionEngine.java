@@ -24,8 +24,8 @@ public final class RedactionEngine {
 
     private record Rule(String name, Pattern pattern, boolean multilinePreserve) {}
 
-    private static final Pattern PEM_BEGIN_LINE = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----");
-    private static final Pattern PEM_END_LINE = Pattern.compile("-----END [A-Z0-9 ]*PRIVATE KEY-----");
+    private static final Pattern PEM_BEGIN_LINE = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----");
+    private static final Pattern PEM_END_LINE = Pattern.compile("-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----");
     private static final Pattern SENSITIVE_JSON_KEY = Pattern.compile(
             "(?i)^(?:password|passwd|pwd|secret|token|authorization|cookie|set[-_]?cookie|"
                     + "api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|"
@@ -38,7 +38,7 @@ public final class RedactionEngine {
             new Rule(
                     "PRIVATE_KEY",
                     Pattern.compile(
-                            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
                             Pattern.MULTILINE
                     ),
                     true
@@ -47,7 +47,7 @@ public final class RedactionEngine {
             new Rule(
                     "PRIVATE_KEY",
                     Pattern.compile(
-                            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*$",
+                            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*$",
                             Pattern.MULTILINE
                     ),
                     true
@@ -103,8 +103,18 @@ public final class RedactionEngine {
                     false
             ),
             new Rule(
+                    "KV_SECRET_QUOTED_DQ",
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")([^\"\\r\\n]{4,})(\")"),
+                    false
+            ),
+            new Rule(
+                    "KV_SECRET_QUOTED_SQ",
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*')(?!\\[REDACTED:|(?:null|true|false|none|empty)')([^'\\r\\n]{4,})(')"),
+                    false
+            ),
+            new Rule(
                     "KV_SECRET",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*['\"]?)(?!\\[REDACTED:|(?:null|true|false|none)(?:[\\s'\",;}\\]&]|$))([^\\s'\",;}\\]&]{4,})(['\"]?)"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(password|passwd|pwd|secret|api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|private[-_]?key|client[-_]?secret|secret[-_]?key|session[-_]?token|id[-_]?token|bearer[-_]?token|csrf[-_]?token|oauth[-_]?token|token)(\\s*[:=]\\s*)(?!['\"]|\\[REDACTED:|(?:null|true|false|none|empty)(?:[\\s,.;}\\]\\)>&]|$))([^\\s'\",;}\\]\\)>&]{4,})()"),
                     false
             ),
             new Rule(
@@ -291,8 +301,8 @@ public final class RedactionEngine {
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]";
             case "JDBC_URL_CREDENTIAL", "URI_CREDENTIAL" ->
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]" + matcher.group(3);
-            case "KV_SECRET" ->
-                    matcher.group(1) + matcher.group(2) + "[REDACTED:" + rule.name() + "]" + matcher.group(4);
+            case "KV_SECRET", "KV_SECRET_QUOTED_DQ", "KV_SECRET_QUOTED_SQ" ->
+                    matcher.group(1) + matcher.group(2) + "[REDACTED:KV_SECRET]" + matcher.group(4);
             default -> "[REDACTED:" + rule.name() + "]";
         };
     }

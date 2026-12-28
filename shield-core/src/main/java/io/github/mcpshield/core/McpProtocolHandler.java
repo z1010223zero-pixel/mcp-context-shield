@@ -378,6 +378,7 @@ public final class McpProtocolHandler {
 
         // Full egress redaction on JSON-RPC error responses (error.message + error.data + _meta)
         if (obj.has("error") && obj.get("error").isObject()) {
+            releaseInFlightPaginationChain(pending, true);
             int redactions = redactor.redactJsonTree(obj);
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_ERROR",
@@ -398,8 +399,12 @@ public final class McpProtocolHandler {
             return finalizeClientEgress(obj, rawJson, false);
         }
 
-        if ("tools/list".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
-            return handleToolsListResponse(obj, resultObj, pending);
+        if ("tools/list".equals(pending.method())) {
+            if (obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
+                return handleToolsListResponse(obj, resultObj, pending);
+            }
+            releaseInFlightPaginationChain(pending, true);
+            return finalizeClientEgress(obj, rawJson, false);
         }
 
         if ("tools/call".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
@@ -425,6 +430,29 @@ public final class McpProtocolHandler {
     }
 
     /**
+     * Releases any in-flight pagination cursor ownership when a tools/list request terminates
+     * via JSON-RPC error, malformed/non-array result, or unexpected upstream exit (CS-004).
+     */
+    private void releaseInFlightPaginationChain(PendingClientCall pending, boolean invalidateChain) {
+        if (pending == null || !"tools/list".equals(pending.method())) {
+            return;
+        }
+        PaginationChain chain = pending.boundPaginationChain();
+        String reqCursor = pending.listRequestCursor();
+        if (reqCursor == null && chain == null) {
+            return;
+        }
+        synchronized (catalogLock) {
+            if (reqCursor != null && inFlightCursorOwners.get(reqCursor) == chain) {
+                inFlightCursorOwners.remove(reqCursor);
+            }
+            if (invalidateChain && chain != null) {
+                chain.invalidated = true;
+            }
+        }
+    }
+
+    /**
      * Drains all unresolved client requests when the upstream process terminates unexpectedly,
      * emitting explicit JSON-RPC error responses without claiming non-execution and without retrying.
      */
@@ -436,6 +464,7 @@ public final class McpProtocolHandler {
             if (pending == null) {
                 continue;
             }
+            releaseInFlightPaginationChain(pending, true);
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
                     0, 0, 0, 0, 0, ms);
@@ -569,6 +598,9 @@ public final class McpProtocolHandler {
                     toolsArr.add(buildSearchSchema());
                 }
             }
+        } else {
+            // Malformed or missing tools array -> release in-flight cursor ownership cleanly
+            releaseInFlightPaginationChain(pending, true);
         }
         return finalizeClientEgress(envelope, null, true);
     }
