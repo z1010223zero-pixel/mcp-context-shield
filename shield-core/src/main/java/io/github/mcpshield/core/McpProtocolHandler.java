@@ -62,15 +62,18 @@ public final class McpProtocolHandler {
             long startedNanos,
             long catalogGeneration,
             String listRequestCursor,
-            ToolMeta sendTimeToolMeta
+            ToolMeta sendTimeToolMeta,
+            PaginationChain boundPaginationChain
     ) {}
 
     private static final class PaginationChain {
+        final long chainId;
         final long generation;
         final Map<String, ToolMeta> tools = new HashMap<>();
         final Set<String> upstreamNames = new HashSet<>();
 
-        PaginationChain(long generation) {
+        PaginationChain(long chainId, long generation) {
+            this.chainId = chainId;
             this.generation = generation;
         }
     }
@@ -91,9 +94,11 @@ public final class McpProtocolHandler {
     // Catalog generation & per-chain cursor state (synchronized by catalogLock for atomic full-refresh transitions)
     private final Object catalogLock = new Object();
     private final AtomicLong catalogGeneration = new AtomicLong(1L);
+    private final AtomicLong nextChainId = new AtomicLong(1L);
     private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
     private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
     private final Map<String, PaginationChain> activePaginationChains = new HashMap<>();
+    private final Set<String> ambiguousCursors = new HashSet<>();
 
     private volatile String detectedProtocol = "unknown";
     private volatile String readChunkToolName;
@@ -133,6 +138,37 @@ public final class McpProtocolHandler {
 
     public long getCatalogGeneration() {
         return catalogGeneration.get();
+    }
+
+    /**
+     * Lightweight read-only check so the stdio runner can dispatch local virtual tool calls
+     * concurrently without blocking upstream forwarding or other evidence handles.
+     */
+    public boolean isVirtualToolCall(String rawJson) {
+        try {
+            JsonNode root = mapper.readTree(rawJson);
+            if (!(root instanceof ObjectNode obj)) {
+                return false;
+            }
+            if (!obj.has("id") || obj.get("id").isNull()) {
+                return false;
+            }
+            if (!obj.has("method") || !"tools/call".equals(obj.get("method").asText())) {
+                return false;
+            }
+            JsonNode params = obj.get("params");
+            if (params == null || !params.has("name") || !params.get("name").isTextual()) {
+                return false;
+            }
+            String toolName = params.get("name").asText();
+            return toolName.equals(readChunkToolName) || toolName.equals(searchToolName);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String safeProtocol() {
+        return redactor.redactLine(detectedProtocol);
     }
 
     public Action onClientMessage(String rawJson) {
@@ -186,7 +222,7 @@ public final class McpProtocolHandler {
 
             // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
             if (!config.isExecutionAllowed(toolName)) {
-                stats.record(sessionId, detectedProtocol, redactor.redactLine(toolName), "EXECUTION_DENIED",
+                stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "EXECUTION_DENIED",
                         0, 0, 0, 0, 0, 0L);
                 return Action.toClient(errorJson(idNode, -32001,
                         "Execution denied by policy for tool: " + toolName));
@@ -200,22 +236,36 @@ public final class McpProtocolHandler {
                 sendMeta = knownTools.get(toolName);
             }
             clientPending.put(idKey, new PendingClientCall(
-                    idNode.deepCopy(), method, toolName, System.nanoTime(), sendGen, null, sendMeta
+                    idNode.deepCopy(), method, toolName, System.nanoTime(), sendGen, null, sendMeta, null
             ));
             return Action.toUpstream(rawJson);
         }
 
         String requestCursor = null;
+        long sendGen;
+        PaginationChain boundChain = null;
         if ("tools/list".equals(method)) {
             JsonNode params = obj.get("params");
             JsonNode cursor = params != null ? params.get("cursor") : null;
             if (cursor != null && cursor.isTextual() && !cursor.asText().isEmpty()) {
                 requestCursor = cursor.asText();
             }
+            synchronized (catalogLock) {
+                sendGen = catalogGeneration.get();
+                if (requestCursor == null) {
+                    // Fresh page-1 starts its own uniquely identified chain at send time
+                    boundChain = new PaginationChain(nextChainId.getAndIncrement(), sendGen);
+                } else if (!ambiguousCursors.contains(requestCursor)) {
+                    // Continuation MUST claim an already-active chain at SEND TIME (single-use)
+                    boundChain = activePaginationChains.remove(requestCursor);
+                }
+            }
+        } else {
+            sendGen = catalogGeneration.get();
         }
 
         clientPending.put(idKey, new PendingClientCall(
-                idNode.deepCopy(), method, "", System.nanoTime(), catalogGeneration.get(), requestCursor, null
+                idNode.deepCopy(), method, "", System.nanoTime(), sendGen, requestCursor, null, boundChain
         ));
         return Action.toUpstream(rawJson);
     }
@@ -265,7 +315,7 @@ public final class McpProtocolHandler {
         if (obj.has("error") && obj.get("error").isObject()) {
             int redactions = redactor.redactJsonTree(obj);
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
-            stats.record(sessionId, detectedProtocol, redactor.redactLine(pending.toolName()), "UPSTREAM_ERROR",
+            stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_ERROR",
                     rawJson.length(), rawJson.length(), 0, 0, redactions, ms);
             return Action.toClient(toJson(obj));
         }
@@ -304,6 +354,7 @@ public final class McpProtocolHandler {
             catalogGeneration.incrementAndGet();
             knownTools.clear();
             activePaginationChains.clear();
+            ambiguousCursors.clear();
         }
     }
 
@@ -320,7 +371,7 @@ public final class McpProtocolHandler {
                 continue;
             }
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
-            stats.record(sessionId, detectedProtocol, redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
+            stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
                     0, 0, 0, 0, 0, ms);
             errors.add(errorJson(
                     pending.idNode(),
@@ -397,40 +448,36 @@ public final class McpProtocolHandler {
 
             synchronized (catalogLock) {
                 long currentGen = catalogGeneration.get();
-                if (pending.catalogGeneration() == currentGen) {
-                    PaginationChain chain;
-                    if (pending.listRequestCursor() == null) {
-                        // Fresh page-1 starts its own isolated chain
-                        chain = new PaginationChain(currentGen);
-                    } else {
-                        // Continuation page MUST match an active expected cursor (single-use)
-                        chain = activePaginationChains.remove(pending.listRequestCursor());
+                PaginationChain chain = pending.boundPaginationChain();
+                if (pending.catalogGeneration() == currentGen && chain != null && chain.generation == currentGen) {
+                    for (JsonNode tool : toolsArr) {
+                        if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
+                            String name = tool.get("name").asText();
+                            boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
+                            chain.tools.put(name, new ToolMeta(name, hasOutputSchema));
+                            chain.upstreamNames.add(name);
+                        }
                     }
 
-                    if (chain != null && chain.generation == currentGen) {
-                        for (JsonNode tool : toolsArr) {
-                            if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
-                                String name = tool.get("name").asText();
-                                boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
-                                chain.tools.put(name, new ToolMeta(name, hasOutputSchema));
-                                chain.upstreamNames.add(name);
-                            }
+                    if (hasMorePages) {
+                        // Bound concurrent chains map to avoid unbounded growth
+                        if (activePaginationChains.size() > 64) {
+                            activePaginationChains.clear();
                         }
-
-                        if (hasMorePages) {
-                            // Bound concurrent chains map to avoid unbounded growth
-                            if (activePaginationChains.size() > 64) {
-                                activePaginationChains.clear();
-                            }
-                            activePaginationChains.put(nextCursor, chain);
+                        if (ambiguousCursors.contains(nextCursor) || activePaginationChains.containsKey(nextCursor)) {
+                            // Cursor ambiguity across concurrent chains -> conservatively invalidate both
+                            activePaginationChains.remove(nextCursor);
+                            ambiguousCursors.add(nextCursor);
                         } else {
-                            // Atomically publish ONLY a verified complete chain
-                            knownTools.clear();
-                            knownTools.putAll(chain.tools);
-                            observedUpstreamToolNames.clear();
-                            observedUpstreamToolNames.addAll(chain.upstreamNames);
-                            resolveVirtualToolCollision();
+                            activePaginationChains.put(nextCursor, chain);
                         }
+                    } else {
+                        // Atomically publish ONLY a verified complete send-time-bound chain
+                        knownTools.clear();
+                        knownTools.putAll(chain.tools);
+                        observedUpstreamToolNames.clear();
+                        observedUpstreamToolNames.addAll(chain.upstreamNames);
+                        resolveVirtualToolCollision();
                     }
                 }
                 // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)
@@ -475,7 +522,7 @@ public final class McpProtocolHandler {
         // Modern non-completed states (e.g. input_required / elicitation): never compress!
         if (isNonCompletedModernResult(resultObj)) {
             int r = metaRedactions + (config.strictMode() ? redactor.redactJsonTree(envelope) : 0);
-            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_NON_COMPLETED",
+            stats.record(sessionId, safeProtocol(), safeToolName, "PASSTHROUGH_NON_COMPLETED",
                     0, 0, 0, 0, r, latencyMs);
             return toJson(envelope);
         }
@@ -488,13 +535,13 @@ public final class McpProtocolHandler {
                     && !"TOOL_NOT_IN_COMPRESS_ALLOWLIST".equals(contractViolation)
                     && !"TOOL_DECLARATION_UNOBSERVED".equals(contractViolation)
                     && !"CATALOG_GENERATION_MISMATCH".equals(contractViolation)) {
-                stats.record(sessionId, detectedProtocol, safeToolName, "STRICT_REJECT_" + contractViolation,
+                stats.record(sessionId, safeProtocol(), safeToolName, "STRICT_REJECT_" + contractViolation,
                         0, 0, 0, 0, metaRedactions, latencyMs);
                 return errorJson(envelope.get("id"), -32010,
                         "Strict mode rejected unsupported content contract (" + contractViolation + ") for tool: " + toolName);
             }
             int bodyRedactions = config.strictMode() ? redactor.redactJsonTree(envelope) : 0;
-            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_" + contractViolation,
+            stats.record(sessionId, safeProtocol(), safeToolName, "PASSTHROUGH_" + contractViolation,
                     0, 0, 0, 0, metaRedactions + bodyRedactions, latencyMs);
             return toJson(envelope);
         }
@@ -520,7 +567,7 @@ public final class McpProtocolHandler {
                 totalRedactions += redactor.redactJsonTree(envelope);
             }
             int tok = StatsLogger.estimateTokens(scrubbedText);
-            stats.record(sessionId, detectedProtocol, safeToolName, "PASSTHROUGH_BELOW_THRESHOLD",
+            stats.record(sessionId, safeProtocol(), safeToolName, "PASSTHROUGH_BELOW_THRESHOLD",
                     rawBytes, scrubbedBytes, tok, tok, totalRedactions, latencyMs);
             return toJson(envelope);
         }
@@ -539,7 +586,7 @@ public final class McpProtocolHandler {
 
         int outBytes = summary.getBytes(StandardCharsets.UTF_8).length;
         String actionLabel = handleId != null ? "COMPRESSED" : "COMPRESSED_OVER_CAPACITY";
-        stats.record(sessionId, detectedProtocol, safeToolName, actionLabel,
+        stats.record(sessionId, safeProtocol(), safeToolName, actionLabel,
                 rawBytes, outBytes,
                 StatsLogger.estimateTokens(scrubbedText),
                 StatsLogger.estimateTokens(summary),
@@ -629,7 +676,7 @@ public final class McpProtocolHandler {
         EvidenceStore.ReadResult res = store.readChunk(sessionId, upstreamId, handleId, startLine, limit);
         long ms = (System.nanoTime() - start) / 1_000_000L;
         if (res.status() != EvidenceStore.Status.OK) {
-            stats.record(sessionId, detectedProtocol, readChunkToolName, "READ_DENIED_" + res.status().name(),
+            stats.record(sessionId, safeProtocol(), readChunkToolName, "READ_DENIED_" + res.status().name(),
                     0, 0, 0, 0, 0, ms);
             return toolTextResponse(idNode, redactor.redactText("[" + res.status().name() + "] " + res.message()).redactedText(), true);
         }
@@ -638,7 +685,7 @@ public final class McpProtocolHandler {
         // Defense-in-depth egress check on virtual tool output
         RedactionEngine.RedactionResult checked = redactor.redactText(body);
         int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
-        stats.record(sessionId, detectedProtocol, readChunkToolName, "VIRTUAL_READ_CHUNK",
+        stats.record(sessionId, safeProtocol(), readChunkToolName, "VIRTUAL_READ_CHUNK",
                 outBytes, outBytes,
                 StatsLogger.estimateTokens(checked.redactedText()),
                 StatsLogger.estimateTokens(checked.redactedText()),
@@ -658,7 +705,7 @@ public final class McpProtocolHandler {
         EvidenceStore.SearchResult res = store.search(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches);
         long ms = (System.nanoTime() - start) / 1_000_000L;
         if (res.status() != EvidenceStore.Status.OK) {
-            stats.record(sessionId, detectedProtocol, searchToolName, "SEARCH_DENIED_" + res.status().name(),
+            stats.record(sessionId, safeProtocol(), searchToolName, "SEARCH_DENIED_" + res.status().name(),
                     0, 0, 0, 0, 0, ms);
             return toolTextResponse(idNode, redactor.redactText("[" + res.status().name() + "] " + res.message()).redactedText(), true);
         }
@@ -672,7 +719,7 @@ public final class McpProtocolHandler {
         }
         RedactionEngine.RedactionResult checked = redactor.redactText(sb.toString());
         int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
-        stats.record(sessionId, detectedProtocol, searchToolName, "VIRTUAL_SEARCH",
+        stats.record(sessionId, safeProtocol(), searchToolName, "VIRTUAL_SEARCH",
                 outBytes, outBytes,
                 StatsLogger.estimateTokens(checked.redactedText()),
                 StatsLogger.estimateTokens(checked.redactedText()),

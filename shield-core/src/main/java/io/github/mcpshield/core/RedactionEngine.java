@@ -26,6 +26,12 @@ public final class RedactionEngine {
 
     private static final Pattern PEM_BEGIN_LINE = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----");
     private static final Pattern PEM_END_LINE = Pattern.compile("-----END [A-Z0-9 ]*PRIVATE KEY-----");
+    private static final Pattern SENSITIVE_JSON_KEY = Pattern.compile(
+            "(?i)^(?:password|passwd|pwd|secret|token|authorization|cookie|set[-_]?cookie|"
+                    + "api[-_]?key|apikey|auth[-_]?token|access[-_]?token|refresh[-_]?token|"
+                    + "id[-_]?token|session[-_]?token|private[-_]?key|client[-_]?secret|"
+                    + "secret[-_]?key|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|credential|credentials)$"
+    );
 
     private static final List<Rule> RULES = List.of(
             // 1. Complete multi-line PEM private keys MUST run first and preserve exact newline count.
@@ -63,7 +69,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "HTTP_SECRET_HEADER",
-                    Pattern.compile("(?i)(\\b(?:Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n;]{4,})"),
+                    Pattern.compile("(?i)(\\b(?:Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n]{4,})"),
                     false
             ),
             new Rule(
@@ -214,11 +220,20 @@ public final class RedactionEngine {
                 String origKey = entry.getKey();
                 JsonNode val = entry.getValue();
                 if (val != null && val.isTextual()) {
-                    RedactionResult valRes = redactText(val.asText());
-                    if (valRes.redactionCount() > 0) {
-                        count.addAndGet(valRes.redactionCount());
-                        val = TextNode.valueOf(valRes.redactedText());
+                    String rawVal = val.asText();
+                    if (SENSITIVE_JSON_KEY.matcher(origKey).matches()
+                            && !rawVal.isEmpty()
+                            && !rawVal.startsWith("[REDACTED:")) {
+                        count.incrementAndGet();
+                        val = TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]");
                         obj.set(origKey, val);
+                    } else {
+                        RedactionResult valRes = redactText(rawVal);
+                        if (valRes.redactionCount() > 0) {
+                            count.addAndGet(valRes.redactionCount());
+                            val = TextNode.valueOf(valRes.redactedText());
+                            obj.set(origKey, val);
+                        }
                     }
                 } else {
                     redactJsonNodeRecursive(val, count);

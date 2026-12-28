@@ -243,6 +243,18 @@ public final class EvidenceStore {
 
     public SearchResult search(String sessionId, String upstreamId, String handleId,
                                String query, boolean regex, int contextLines, int maxMatches) {
+        return searchInternal(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches, null);
+    }
+
+    SearchResult searchWithLineHook(String sessionId, String upstreamId, String handleId,
+                                    String query, boolean regex, int contextLines, int maxMatches,
+                                    Runnable perLineHook) {
+        return searchInternal(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches, perLineHook);
+    }
+
+    private SearchResult searchInternal(String sessionId, String upstreamId, String handleId,
+                                        String query, boolean regex, int contextLines, int maxMatches,
+                                        Runnable perLineHook) {
         if (query == null || query.isEmpty()) {
             return new SearchResult(Status.INVALID_QUERY, "Query must not be empty", 0, List.of());
         }
@@ -278,6 +290,9 @@ public final class EvidenceStore {
 
         try {
             for (int i = 0; i < totalLines; i++) {
+                if (perLineHook != null) {
+                    perLineHook.run();
+                }
                 if (System.nanoTime() > deadlineNanos) {
                     throw new BudgetExceededException("time budget exhausted");
                 }

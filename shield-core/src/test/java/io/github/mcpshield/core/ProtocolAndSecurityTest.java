@@ -15,6 +15,8 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -880,5 +882,129 @@ class ProtocolAndSecurityTest {
 
         // Fresh call in gen 2 DOES compress cleanly
         assertTrue(invokeToolAndGetText(handler, 22, "tool_x", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+    }
+
+    @Test
+    void cs003StructuredJsonSecretFieldsMultiCookieAndProtocolStatsRedaction(@TempDir Path tmp) throws Exception {
+        Path statsFile = tmp.resolve("strict-meta-stats.jsonl");
+        RedactionEngine redactor = new RedactionEngine();
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(statsFile, Set.of("get_logs"), false),
+                redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsFile), "s_meta", "u_meta"
+        );
+
+        // 1. Crafted protocolVersion containing synthetic secret MUST be redacted in stats.jsonl and egress
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25 Bearer DUMMY_PROTO_SECRET_001\",\"capabilities\":{}}}");
+        String initOut = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25 Bearer DUMMY_PROTO_SECRET_001\",\"auth\":{\"password\":\"DUMMY_RAW_JSON_PASS_001\",\"api_key\":\"DUMMY_RAW_JSON_APIKEY_001\",\"authorization\":\"DUMMY_RAW_JSON_AUTH_001\",\"token\":\"DUMMY_RAW_JSON_TOK_001\"}}}"
+        ).respondToClient();
+        assertFalse(initOut.contains("DUMMY_PROTO_SECRET_001"));
+        assertFalse(initOut.contains("DUMMY_RAW_JSON_PASS_001"));
+        assertFalse(initOut.contains("DUMMY_RAW_JSON_APIKEY_001"));
+        assertFalse(initOut.contains("DUMMY_RAW_JSON_AUTH_001"));
+        assertFalse(initOut.contains("DUMMY_RAW_JSON_TOK_001"));
+        assertTrue(initOut.contains("[REDACTED:JSON_SECRET_FIELD]"));
+
+        // 2. Multi-cookie header (past ';') + structured error.data secret fields MUST all be redacted
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{}}}");
+        String errOut = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Cookie: theme=dark; session=DUMMY_MULTI_COOKIE_001\",\"data\":{\"clientSecret\":\"DUMMY_ERR_CLIENT_SECRET_001\",\"safeField\":\"order-42\"}}}"
+        ).respondToClient();
+        assertFalse(errOut.contains("DUMMY_MULTI_COOKIE_001"));
+        assertFalse(errOut.contains("DUMMY_ERR_CLIENT_SECRET_001"));
+        assertTrue(errOut.contains("order-42")); // Normal non-sensitive field preserved
+
+        // 3. stats.jsonl MUST contain zero synthetic secrets (even from crafted protocolVersion)
+        String statsText = Files.readString(statsFile);
+        assertFalse(statsText.isBlank());
+        assertFalse(statsText.contains("DUMMY_PROTO_SECRET_001"));
+        assertFalse(statsText.contains("DUMMY_"));
+    }
+
+    @Test
+    void cs005TrueConcurrentOverlapReadWhileSearchMidScan() throws Exception {
+        EvidenceStore store = new EvidenceStore(60L, 1024 * 1024L, Clock.systemUTC(), 64, 100_000L, 2_000L);
+        String hA = store.storeRedacted("s1", "u1", "logs", "line1\nline2\nline3 needle\n").handleId();
+        String hB = store.storeRedacted("s1", "u1", "logs", "otherA\notherB\n").handleId();
+
+        CountDownLatch searchEntered = new CountDownLatch(1);
+        CountDownLatch allowSearchFinish = new CountDownLatch(1);
+        AtomicReference<EvidenceStore.SearchResult> searchResRef = new AtomicReference<>();
+
+        Thread searchThread = Thread.ofVirtual().start(() -> {
+            EvidenceStore.SearchResult r = store.searchWithLineHook(
+                    "s1", "u1", hA, "needle", false, 0, 5,
+                    () -> {
+                        searchEntered.countDown();
+                        try {
+                            allowSearchFinish.await(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+            );
+            searchResRef.set(r);
+        });
+
+        // Wait until search on hA is ACTUALLY mid-scan
+        assertTrue(searchEntered.await(2, TimeUnit.SECONDS), "Search did not enter scan loop");
+
+        // While search on hA is paused mid-scan, readChunk on hB MUST complete immediately without blocking!
+        long t0 = System.currentTimeMillis();
+        EvidenceStore.ReadResult readB = store.readChunk("s1", "u1", hB, 1, 5);
+        long readMs = System.currentTimeMillis() - t0;
+
+        assertEquals(EvidenceStore.Status.OK, readB.status());
+        assertTrue(readB.content().contains("L1: otherA"));
+        assertTrue(readMs < 500L, "readChunk blocked on concurrent search: " + readMs + "ms");
+
+        // Release search and confirm it finishes cleanly with zero spurious eviction
+        allowSearchFinish.countDown();
+        searchThread.join(3_000L);
+        assertNotNull(searchResRef.get());
+        assertEquals(EvidenceStore.Status.OK, searchResRef.get().status());
+        assertEquals(1, searchResRef.get().totalMatches());
+    }
+
+    @Test
+    void cs004SendTimeChainBindingRejectsAmbiguousCursorsAndEarlyOrLateContinuations() throws Exception {
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(null, Set.of("tool_a", "tool_b", "tool_c"), false),
+                new RedactionEngine(), new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(null), "s_amb", "u_amb"
+        );
+        String payload = ("2026-12-28 18:10:00 INFO filler " + "q".repeat(60) + "\n").repeat(25);
+
+        // 1. Early continuation sent BEFORE page-1 returns nextCursor="early_c" MUST NOT hijack later page-1 chain!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"early_c\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"early_c\"}}");
+        // Now early continuation (id=1) responds AFTER page-1 populated nextCursor="early_c":
+        // Because id=1 had boundChain=null at SEND time, it MUST NOT publish!
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"tool_b\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        assertFalse(invokeToolAndGetText(handler, 3, "tool_a", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(invokeToolAndGetText(handler, 4, "tool_b", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 2. Two concurrent page-1 chains emitting the SAME nextCursor="dup_c" -> cursor ambiguity -> conservative non-publish!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"dup_c\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[{\"name\":\"tool_b\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"dup_c\"}}");
+
+        // Continuation for ambiguous cursor "dup_c" MUST conservatively NOT publish!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{\"cursor\":\"dup_c\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"tools\":[{\"name\":\"tool_c\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        assertFalse(invokeToolAndGetText(handler, 13, "tool_a", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(invokeToolAndGetText(handler, 14, "tool_b", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertFalse(invokeToolAndGetText(handler, 15, "tool_c", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+        // 3. Normal unambiguous sequential pagination still publishes cleanly
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"tools\":[{\"name\":\"tool_a\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"clean_p2\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{\"cursor\":\"clean_p2\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"tools\":[{\"name\":\"tool_c\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        assertTrue(invokeToolAndGetText(handler, 22, "tool_a", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        assertTrue(invokeToolAndGetText(handler, 23, "tool_c", payload).contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
     }
 }
