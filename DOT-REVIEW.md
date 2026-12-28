@@ -62,3 +62,16 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-006 · P2 · OPEN**，关联 [#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)：有界帧内存与完整超限帧子进程负例已加入。继续验证读取过程中有界确定结果及未决请求收尾，LF/CRLF 合法边界一致，两方向协议、诊断、取消和关闭的合成回归；无实际资源耗尽观察。
 
 #1–4 已逐条补充复验证据，均仍 OPEN。正式 Modern/外部交互客户端、固定竞品及真实 Agent 诊断仍未验，不能宣称发布已验收或安全完全通过。
+
+## 审核记录 005 · 2026-12-28 18:32（UTC+8）
+
+审核对象：[main@d2aea71](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/d2aea71bb7d3afed9f6026eeffc75e99d804ab85)，完整 SHA `d2aea71bb7d3afed9f6026eeffc75e99d804ab85`；独立模型 GPT-6.2 Astra Ultra。相对上轮向前 3、落后 0，12 文件，主体修复 `b906cc2479458306f706171198d7aa4684f15ae6`；基础保护与审计链核实。[精确 CI 52274286360/job 161658590350](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52274286360/job/161658590350) 原始日志 Temurin21.0.13+2，18 core + 1 SDK + 8 subprocess + 2 CLI + 1 eval = 30/30，无跳过，fat JAR 打包通过。非本地重跑，未进行攻击/负载测试。
+
+- **CS-001/002 · VERIFIED（原范围）**：维持原容量与进程退出验收。
+- **CS-003 · P1 · REOPENED**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：ProtocolAndSecurityTest:888–923 所测文本/组合字段及协议日志改善；不同复合文本形态和完整本地错误/其余出口仍需合成回归。未观察实际泄露，不公开未修复安全细节。
+- **CS-004 · P1 · REOPENED**（[#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)）：续页发送时绑定链、同游标并发首页与孤立迟到页改善；McpProtocolHandler:248–264,462–480 仍需补已在途时游标再发行的歧义和单次领取回归，不能发布不确定目录或压缩不确定契约。
+- **CS-005 · P2 · OPEN**（[#2](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/2)）：ProtocolAndSecurityTest:925–967 的 store 层门闩重叠已测；stdio 同连接双请求完成已测，但未证明另一个句柄能在搜索未结束时返回。StdioProxyRunner:193–194,290–311 的并发上限、饱和退化需明确并实际回归，不能泛化为永不阻塞。
+- **CS-006 · P2 · OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：上游读取期间有界失败及 LF/CRLF 边界已测；另一方向读取与未决请求有界收尾仍需补证，不依赖完整终止，保持诊断处理、取消和不重跑。无实际资源耗尽观察。
+- **CS-007 · P2 · OPEN（本轮新异步路由边界）**：虚拟请求在入队与真正执行间可能跨目录代际；StdioProxyRunner 的异步分支与 McpProtocolHandler 的动态虚拟工具路由必须一致。固定接收时的可靠本地路由，或明确受控拒绝；目录刷新/名称冲突前后，使用受控暂停验证每个在途请求恰得一次匹配 ID 的确定响应或一次转发，不静默丢弃、不重跑。为源码路径推演，未实测复现；独立于原检索工作量缺陷。
+
+#1–4 已补充复验证据保持 OPEN。新增 Stage 1 指南不等于真实客户端验收；正式 Modern/外部客户端、固定竞品与真实 Agent 诊断仍未测，不能宣布发布通过。
