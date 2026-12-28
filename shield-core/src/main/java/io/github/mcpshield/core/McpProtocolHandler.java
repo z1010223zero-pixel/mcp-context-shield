@@ -1,0 +1,596 @@
+package io.github.mcpshield.core;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import io.modelcontextprotocol.spec.ProtocolVersions;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Protocol-strict MCP JSON-RPC 2.0 proxy handler.
+ * Enforces:
+ * - Same-version in/out (Classic 2025-11-25 or Modern 2026-07-28); NO cross-version translation.
+ * - Separate client-initiated vs server-initiated pending ID tables (prevents bidirectional ID collision).
+ * - Modern un-discovered tool safety: never compress a tool whose declaration was not observed in tools/list.
+ * - Strict single-text contract check (no outputSchema, no structuredContent, no extra item metadata, completed only).
+ * - Strict order: redact FIRST -> summarize/index -> cache; full egress redaction including errors and metadata.
+ */
+public final class McpProtocolHandler {
+
+    public static final String PROTOCOL_CLASSIC = ProtocolVersions.MCP_2025_11_25;
+    public static final String PROTOCOL_MODERN = "2026-07-28";
+
+    public record Action(
+            String forwardToUpstream,
+            String respondToClient
+    ) {
+        public static Action toUpstream(String json) {
+            return new Action(json, null);
+        }
+
+        public static Action toClient(String json) {
+            return new Action(null, json);
+        }
+    }
+
+    private record PendingClientCall(String method, String toolName, long startedNanos) {}
+
+    private record ToolMeta(String name, boolean hasOutputSchema) {}
+
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final ShieldConfig config;
+    private final RedactionEngine redactor;
+    private final EvidenceStore store;
+    private final JvmLogCompressor compressor;
+    private final StatsLogger stats;
+    private final String sessionId;
+    private final String upstreamId;
+
+    // Separate bidirectional pending tables prevent client/server ID collision!
+    private final Map<String, PendingClientCall> clientPending = new ConcurrentHashMap<>();
+    private final Map<String, String> serverPending = new ConcurrentHashMap<>();
+    private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
+    private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
+
+    private volatile String detectedProtocol = "unknown";
+    private volatile String readChunkToolName;
+    private volatile String searchToolName;
+
+    public McpProtocolHandler(
+            ShieldConfig config,
+            RedactionEngine redactor,
+            EvidenceStore store,
+            JvmLogCompressor compressor,
+            StatsLogger stats,
+            String sessionId,
+            String upstreamId
+    ) {
+        this.config = config;
+        this.redactor = redactor;
+        this.store = store;
+        this.compressor = compressor;
+        this.stats = stats;
+        this.sessionId = sessionId;
+        this.upstreamId = upstreamId;
+        this.readChunkToolName = config.virtualToolPrefix() + "read_chunk";
+        this.searchToolName = config.virtualToolPrefix() + "search_output";
+    }
+
+    public String getDetectedProtocol() {
+        return detectedProtocol;
+    }
+
+    public String getReadChunkToolName() {
+        return readChunkToolName;
+    }
+
+    public String getSearchToolName() {
+        return searchToolName;
+    }
+
+    public Action onClientMessage(String rawJson) {
+        JsonNode root;
+        try {
+            root = mapper.readTree(rawJson);
+        } catch (Exception e) {
+            return Action.toClient(errorJson(null, -32700, "Parse error from client"));
+        }
+        if (!(root instanceof ObjectNode obj)) {
+            return Action.toUpstream(rawJson);
+        }
+
+        boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
+        boolean hasId = obj.has("id") && !obj.get("id").isNull();
+
+        // Client -> Server RESPONSE to a server-initiated request (Classic bidirectional flow)
+        if (!hasMethod && hasId) {
+            String idKey = idKey(obj.get("id"));
+            serverPending.remove(idKey);
+            return Action.toUpstream(rawJson);
+        }
+
+        if (!hasMethod) {
+            return Action.toUpstream(rawJson);
+        }
+
+        String method = obj.get("method").asText();
+        detectProtocolFromClientRequest(method, obj);
+
+        // Notification (no id): pass through verbatim (including notifications/cancelled)
+        if (!hasId) {
+            return Action.toUpstream(rawJson);
+        }
+
+        JsonNode idNode = obj.get("id");
+        String idKey = idKey(idNode);
+
+        if ("tools/call".equals(method)) {
+            JsonNode params = obj.get("params");
+            String toolName = (params != null && params.has("name") && params.get("name").isTextual())
+                    ? params.get("name").asText() : "";
+
+            // Handle local virtual tools without ever touching upstream
+            if (toolName.equals(readChunkToolName)) {
+                return Action.toClient(handleVirtualReadChunk(idNode, params));
+            }
+            if (toolName.equals(searchToolName)) {
+                return Action.toClient(handleVirtualSearch(idNode, params));
+            }
+
+            // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
+            if (!config.isExecutionAllowed(toolName)) {
+                stats.record(sessionId, detectedProtocol, toolName, "EXECUTION_DENIED",
+                        0, 0, 0, 0, 0, 0L);
+                return Action.toClient(errorJson(idNode, -32001,
+                        "Execution denied by policy for tool: " + toolName));
+            }
+
+            clientPending.put(idKey, new PendingClientCall(method, toolName, System.nanoTime()));
+            return Action.toUpstream(rawJson);
+        }
+
+        clientPending.put(idKey, new PendingClientCall(method, "", System.nanoTime()));
+        return Action.toUpstream(rawJson);
+    }
+
+    public Action onUpstreamMessage(String rawJson) {
+        JsonNode root;
+        try {
+            root = mapper.readTree(rawJson);
+        } catch (Exception e) {
+            // Dirty non-JSON stdout line from upstream: never crash proxy
+            return new Action(null, null);
+        }
+        if (!(root instanceof ObjectNode obj)) {
+            return Action.toClient(rawJson);
+        }
+
+        boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
+        boolean hasId = obj.has("id") && !obj.get("id").isNull();
+
+        // Server -> Client REQUEST (Classic bidirectional request, e.g. roots/list, sampling/createMessage)
+        if (hasMethod && hasId) {
+            serverPending.put(idKey(obj.get("id")), obj.get("method").asText());
+            int redactions = config.strictMode() ? redactor.redactJsonTree(obj.get("params")) : 0;
+            if (redactions > 0) {
+                return Action.toClient(toJson(obj));
+            }
+            return Action.toClient(rawJson);
+        }
+
+        // Server -> Client NOTIFICATION
+        if (hasMethod) {
+            int redactions = config.strictMode() ? redactor.redactJsonTree(obj.get("params")) : 0;
+            if (redactions > 0) {
+                return Action.toClient(toJson(obj));
+            }
+            return Action.toClient(rawJson);
+        }
+
+        // Server -> Client RESPONSE
+        if (!hasId) {
+            return Action.toClient(rawJson);
+        }
+
+        String idKey = idKey(obj.get("id"));
+        PendingClientCall pending = clientPending.remove(idKey);
+        if (pending == null) {
+            // Unknown ID: still scrub egress in strictMode
+            if (config.strictMode()) {
+                redactor.redactJsonTree(obj);
+                return Action.toClient(toJson(obj));
+            }
+            return Action.toClient(rawJson);
+        }
+
+        // Full egress redaction on JSON-RPC error responses (error.message + error.data)
+        if (obj.has("error") && obj.get("error").isObject()) {
+            int redactions = redactor.redactJsonTree(obj.get("error"));
+            if (obj.has("_meta")) {
+                redactions += redactor.redactJsonTree(obj.get("_meta"));
+            }
+            long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
+            stats.record(sessionId, detectedProtocol, pending.toolName(), "UPSTREAM_ERROR",
+                    rawJson.length(), rawJson.length(), 0, 0, redactions, ms);
+            return Action.toClient(toJson(obj));
+        }
+
+        if ("initialize".equals(pending.method()) && obj.has("result")) {
+            JsonNode pv = obj.get("result").get("protocolVersion");
+            if (pv != null && pv.isTextual()) {
+                detectedProtocol = pv.asText();
+            }
+            return Action.toClient(rawJson);
+        }
+
+        if ("server/discover".equals(pending.method())) {
+            detectedProtocol = PROTOCOL_MODERN;
+            return Action.toClient(rawJson);
+        }
+
+        if ("tools/list".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
+            return Action.toClient(handleToolsListResponse(obj, resultObj));
+        }
+
+        if ("tools/call".equals(pending.method()) && obj.has("result") && obj.get("result") instanceof ObjectNode resultObj) {
+            return Action.toClient(handleToolCallResponse(obj, resultObj, pending));
+        }
+
+        if (config.strictMode()) {
+            int r = redactor.redactJsonTree(obj.get("result"));
+            if (r > 0) {
+                return Action.toClient(toJson(obj));
+            }
+        }
+        return Action.toClient(rawJson);
+    }
+
+    private void detectProtocolFromClientRequest(String method, ObjectNode obj) {
+        if ("server/discover".equals(method)) {
+            detectedProtocol = PROTOCOL_MODERN;
+            return;
+        }
+        if ("initialize".equals(method)) {
+            JsonNode params = obj.get("params");
+            if (params != null && params.has("protocolVersion") && params.get("protocolVersion").isTextual()) {
+                detectedProtocol = params.get("protocolVersion").asText();
+            } else {
+                detectedProtocol = PROTOCOL_CLASSIC;
+            }
+            return;
+        }
+        // Modern 2026-07-28 per-request version declaration in _meta or protocolVersion
+        if (obj.has("protocolVersion") && obj.get("protocolVersion").isTextual()) {
+            detectedProtocol = obj.get("protocolVersion").asText();
+        } else if (obj.has("params") && obj.get("params").has("_meta")) {
+            JsonNode pv = obj.get("params").get("_meta").get("protocolVersion");
+            if (pv != null && pv.isTextual()) {
+                detectedProtocol = pv.asText();
+            }
+        }
+    }
+
+    private String handleToolsListResponse(ObjectNode envelope, ObjectNode resultObj) {
+        JsonNode toolsNode = resultObj.get("tools");
+        if (toolsNode instanceof ArrayNode toolsArr) {
+            for (JsonNode tool : toolsArr) {
+                if (tool.isObject() && tool.has("name") && tool.get("name").isTextual()) {
+                    String name = tool.get("name").asText();
+                    boolean hasOutputSchema = tool.has("outputSchema") && !tool.get("outputSchema").isNull();
+                    knownTools.put(name, new ToolMeta(name, hasOutputSchema));
+                    observedUpstreamToolNames.add(name);
+                }
+            }
+
+            // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)
+            boolean hasMorePages = resultObj.has("nextCursor") && !resultObj.get("nextCursor").isNull()
+                    && !resultObj.get("nextCursor").asText().isEmpty();
+            if (!hasMorePages) {
+                resolveVirtualToolCollision();
+                toolsArr.add(buildReadChunkSchema());
+                toolsArr.add(buildSearchSchema());
+            }
+        }
+        if (config.strictMode()) {
+            redactor.redactJsonTree(resultObj.get("_meta"));
+        }
+        return toJson(envelope);
+    }
+
+    private void resolveVirtualToolCollision() {
+        String basePrefix = config.virtualToolPrefix();
+        String candidateRead = basePrefix + "read_chunk";
+        String candidateSearch = basePrefix + "search_output";
+        int attempt = 1;
+        while (observedUpstreamToolNames.contains(candidateRead) || observedUpstreamToolNames.contains(candidateSearch)) {
+            String altPrefix = "mcp_shield_v" + attempt + "_";
+            candidateRead = altPrefix + "read_chunk";
+            candidateSearch = altPrefix + "search_output";
+            attempt++;
+        }
+        this.readChunkToolName = candidateRead;
+        this.searchToolName = candidateSearch;
+    }
+
+    private String handleToolCallResponse(ObjectNode envelope, ObjectNode resultObj, PendingClientCall pending) {
+        long latencyMs = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
+        String toolName = pending.toolName();
+
+        // Always scrub _meta on egress
+        int metaRedactions = 0;
+        if (resultObj.has("_meta")) {
+            metaRedactions += redactor.redactJsonTree(resultObj.get("_meta"));
+        }
+        if (envelope.has("_meta")) {
+            metaRedactions += redactor.redactJsonTree(envelope.get("_meta"));
+        }
+
+        // Modern non-completed states (e.g. input_required / elicitation): never compress!
+        if (isNonCompletedModernResult(resultObj)) {
+            int r = metaRedactions + (config.strictMode() ? redactor.redactJsonTree(resultObj) : 0);
+            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_NON_COMPLETED",
+                    0, 0, 0, 0, r, latencyMs);
+            return toJson(envelope);
+        }
+
+        // Check strict compressibility contract
+        String contractViolation = checkCompressibilityContract(toolName, resultObj);
+        if (contractViolation != null) {
+            if (config.strictMode() && config.failClosedOnUnsupportedContent()
+                    && config.isCompressionAllowed(toolName)
+                    && !"TOOL_NOT_IN_COMPRESS_ALLOWLIST".equals(contractViolation)
+                    && !"TOOL_DECLARATION_UNOBSERVED".equals(contractViolation)) {
+                stats.record(sessionId, detectedProtocol, toolName, "STRICT_REJECT_" + contractViolation,
+                        0, 0, 0, 0, metaRedactions, latencyMs);
+                return errorJson(envelope.get("id"), -32010,
+                        "Strict mode rejected unsupported content contract (" + contractViolation + ") for tool: " + toolName);
+            }
+            int bodyRedactions = config.strictMode() ? redactor.redactJsonTree(resultObj) : 0;
+            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_" + contractViolation,
+                    0, 0, 0, 0, metaRedactions + bodyRedactions, latencyMs);
+            return toJson(envelope);
+        }
+
+        // Eligible single plain-text result!
+        ArrayNode contentArr = (ArrayNode) resultObj.get("content");
+        ObjectNode textItem = (ObjectNode) contentArr.get(0);
+        String originalText = textItem.get("text").asText();
+        int rawBytes = originalText.getBytes(StandardCharsets.UTF_8).length;
+
+        // STRICT ORDER: Redact FIRST before threshold check (in strictMode) and BEFORE caching/indexing
+        RedactionEngine.RedactionResult redacted = redactor.redactText(originalText);
+        String scrubbedText = redacted.redactedText();
+        int totalRedactions = metaRedactions + redacted.redactionCount();
+        int scrubbedBytes = scrubbedText.getBytes(StandardCharsets.UTF_8).length;
+
+        if (scrubbedBytes <= config.thresholdBytes()) {
+            // Below threshold: in strictMode, still output redacted text!
+            if (config.strictMode() || redacted.redactionCount() > 0) {
+                textItem.set("text", TextNode.valueOf(scrubbedText));
+            }
+            int tok = StatsLogger.estimateTokens(scrubbedText);
+            stats.record(sessionId, detectedProtocol, toolName, "PASSTHROUGH_BELOW_THRESHOLD",
+                    rawBytes, scrubbedBytes, tok, tok, totalRedactions, latencyMs);
+            return toJson(envelope);
+        }
+
+        // Above threshold: store ALREADY-REDACTED text -> compress deterministically
+        String handleId = store.storeRedacted(sessionId, upstreamId, toolName, scrubbedText);
+        JvmLogCompressor.CompressionOutput compressed = compressor.compress(
+                scrubbedText, handleId, totalRedactions, readChunkToolName, searchToolName
+        );
+        String summary = compressed.summaryText();
+        textItem.set("text", TextNode.valueOf(summary));
+
+        int outBytes = summary.getBytes(StandardCharsets.UTF_8).length;
+        stats.record(sessionId, detectedProtocol, toolName, "COMPRESSED",
+                rawBytes, outBytes,
+                StatsLogger.estimateTokens(scrubbedText),
+                StatsLogger.estimateTokens(summary),
+                totalRedactions, latencyMs);
+        return toJson(envelope);
+    }
+
+    /**
+     * Returns null if eligible for compression, or a machine-readable reason code otherwise.
+     */
+    private String checkCompressibilityContract(String toolName, ObjectNode resultObj) {
+        if (!config.isCompressionAllowed(toolName)) {
+            return "TOOL_NOT_IN_COMPRESS_ALLOWLIST";
+        }
+        ToolMeta meta = knownTools.get(toolName);
+        if (meta == null) {
+            // Modern clients may invoke tools without calling tools/list first: never assume no outputSchema!
+            return "TOOL_DECLARATION_UNOBSERVED";
+        }
+        if (meta.hasOutputSchema()) {
+            return "DECLARED_OUTPUT_SCHEMA";
+        }
+        if (resultObj.has("isError") && resultObj.get("isError").asBoolean(false)) {
+            return "IS_ERROR_RESULT";
+        }
+        if (resultObj.has("structuredContent") && !resultObj.get("structuredContent").isNull()) {
+            return "HAS_STRUCTURED_CONTENT";
+        }
+        JsonNode content = resultObj.get("content");
+        if (!(content instanceof ArrayNode arr) || arr.size() != 1) {
+            return "NOT_SINGLE_CONTENT_ITEM";
+        }
+        JsonNode item = arr.get(0);
+        if (!(item instanceof ObjectNode itemObj)) {
+            return "CONTENT_ITEM_NOT_OBJECT";
+        }
+        if (!itemObj.has("type") || !"text".equals(itemObj.get("type").asText()) || !itemObj.has("text") || !itemObj.get("text").isTextual()) {
+            return "NOT_PLAIN_TEXT";
+        }
+        // Reject single text block that carries extra metadata (annotations, _meta, or unknown fields)
+        Set<String> keys = new LinkedHashSet<>();
+        Iterator<String> fieldNames = itemObj.fieldNames();
+        while (fieldNames.hasNext()) {
+            keys.add(fieldNames.next());
+        }
+        if (keys.size() != 2 || !keys.contains("type") || !keys.contains("text")) {
+            return "TEXT_ITEM_HAS_EXTRA_METADATA";
+        }
+        return null;
+    }
+
+    private boolean isNonCompletedModernResult(ObjectNode resultObj) {
+        if (resultObj.has("status") && resultObj.get("status").isTextual()) {
+            String st = resultObj.get("status").asText();
+            if (!"completed".equalsIgnoreCase(st)) {
+                return true;
+            }
+        }
+        return resultObj.has("elicitation") || resultObj.has("inputRequired");
+    }
+
+    private String handleVirtualReadChunk(JsonNode idNode, JsonNode params) {
+        long start = System.nanoTime();
+        JsonNode args = params != null ? params.get("arguments") : null;
+        String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
+        int startLine = args != null && args.has("start_line") ? args.get("start_line").asInt(1) : 1;
+        int limit = args != null && args.has("limit") ? args.get("limit").asInt(60) : 60;
+
+        EvidenceStore.ReadResult res = store.readChunk(sessionId, upstreamId, handleId, startLine, limit);
+        long ms = (System.nanoTime() - start) / 1_000_000L;
+        if (res.status() != EvidenceStore.Status.OK) {
+            stats.record(sessionId, detectedProtocol, readChunkToolName, "READ_DENIED_" + res.status().name(),
+                    0, 0, 0, 0, 0, ms);
+            return toolTextResponse(idNode, "[" + res.status().name() + "] " + res.message(), true);
+        }
+        String body = "[EVIDENCE CHUNK handle=" + handleId + " lines=L" + res.startLine() + "-L" + res.endLine()
+                + " of " + res.totalLines() + "]\n" + res.content();
+        // Defense-in-depth egress check on virtual tool output
+        RedactionEngine.RedactionResult checked = redactor.redactText(body);
+        int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
+        stats.record(sessionId, detectedProtocol, readChunkToolName, "VIRTUAL_READ_CHUNK",
+                outBytes, outBytes,
+                StatsLogger.estimateTokens(checked.redactedText()),
+                StatsLogger.estimateTokens(checked.redactedText()),
+                checked.redactionCount(), ms);
+        return toolTextResponse(idNode, checked.redactedText(), false);
+    }
+
+    private String handleVirtualSearch(JsonNode idNode, JsonNode params) {
+        long start = System.nanoTime();
+        JsonNode args = params != null ? params.get("arguments") : null;
+        String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
+        String query = args != null && args.has("query") ? args.get("query").asText("") : "";
+        boolean regex = args != null && args.has("regex") && args.get("regex").asBoolean(false);
+        int contextLines = args != null && args.has("context_lines") ? args.get("context_lines").asInt(2) : 2;
+        int maxMatches = args != null && args.has("max_matches") ? args.get("max_matches").asInt(15) : 15;
+
+        EvidenceStore.SearchResult res = store.search(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches);
+        long ms = (System.nanoTime() - start) / 1_000_000L;
+        if (res.status() != EvidenceStore.Status.OK) {
+            stats.record(sessionId, detectedProtocol, searchToolName, "SEARCH_DENIED_" + res.status().name(),
+                    0, 0, 0, 0, 0, ms);
+            return toolTextResponse(idNode, "[" + res.status().name() + "] " + res.message(), true);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("[EVIDENCE SEARCH handle=").append(handleId)
+                .append(" total_matches=").append(res.totalMatches())
+                .append(" returned=").append(res.matches().size()).append("]\n");
+        for (EvidenceStore.SearchMatch m : res.matches()) {
+            sb.append("--- Match at L").append(m.lineNumber()).append(" ---\n")
+                    .append(m.snippet()).append('\n');
+        }
+        RedactionEngine.RedactionResult checked = redactor.redactText(sb.toString());
+        int outBytes = checked.redactedText().getBytes(StandardCharsets.UTF_8).length;
+        stats.record(sessionId, detectedProtocol, searchToolName, "VIRTUAL_SEARCH",
+                outBytes, outBytes,
+                StatsLogger.estimateTokens(checked.redactedText()),
+                StatsLogger.estimateTokens(checked.redactedText()),
+                checked.redactionCount(), ms);
+        return toolTextResponse(idNode, checked.redactedText(), false);
+    }
+
+    private ObjectNode buildReadChunkSchema() {
+        ObjectNode tool = mapper.createObjectNode();
+        tool.put("name", readChunkToolName);
+        tool.put("description", "Read exact 1-indexed redacted lines from a cached MCP Shield evidence handle without re-running the upstream tool.");
+        ObjectNode schema = tool.putObject("inputSchema");
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("handle_id").put("type", "string");
+        props.putObject("start_line").put("type", "integer").put("default", 1);
+        props.putObject("limit").put("type", "integer").put("default", 60);
+        ArrayNode req = schema.putArray("required");
+        req.add("handle_id");
+        return tool;
+    }
+
+    private ObjectNode buildSearchSchema() {
+        ObjectNode tool = mapper.createObjectNode();
+        tool.put("name", searchToolName);
+        tool.put("description", "Search redacted evidence by keyword or regex and return matching excerpts with exact original line numbers.");
+        ObjectNode schema = tool.putObject("inputSchema");
+        schema.put("type", "object");
+        ObjectNode props = schema.putObject("properties");
+        props.putObject("handle_id").put("type", "string");
+        props.putObject("query").put("type", "string");
+        props.putObject("regex").put("type", "boolean").put("default", false);
+        props.putObject("context_lines").put("type", "integer").put("default", 2);
+        props.putObject("max_matches").put("type", "integer").put("default", 15);
+        ArrayNode req = schema.putArray("required");
+        req.add("handle_id");
+        req.add("query");
+        return tool;
+    }
+
+    private String toolTextResponse(JsonNode idNode, String text, boolean isError) {
+        ObjectNode env = mapper.createObjectNode();
+        env.put("jsonrpc", "2.0");
+        env.set("id", idNode);
+        ObjectNode result = env.putObject("result");
+        ArrayNode content = result.putArray("content");
+        ObjectNode item = content.addObject();
+        item.put("type", "text");
+        item.put("text", text);
+        if (isError) {
+            result.put("isError", true);
+        }
+        return toJson(env);
+    }
+
+    private String errorJson(JsonNode idNode, int code, String message) {
+        ObjectNode env = mapper.createObjectNode();
+        env.put("jsonrpc", "2.0");
+        if (idNode != null) {
+            env.set("id", idNode);
+        } else {
+            env.putNull("id");
+        }
+        ObjectNode err = env.putObject("error");
+        err.put("code", code);
+        err.put("message", redactor.redactLine(message));
+        return toJson(env);
+    }
+
+    private String idKey(JsonNode idNode) {
+        return idNode.isTextual() ? "s:" + idNode.asText() : "n:" + idNode.asText();
+    }
+
+    private String toJson(JsonNode node) {
+        try {
+            return mapper.writeValueAsString(node);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize JSON-RPC envelope", e);
+        }
+    }
+
+    public List<String> pendingClientIds() {
+        return new ArrayList<>(clientPending.keySet());
+    }
+}

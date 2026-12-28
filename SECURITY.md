@@ -1,0 +1,26 @@
+# Security Boundaries & Threat Model (v0.1)
+
+## Explicit Non-Goals (What This Proxy Is NOT)
+- **Not a sandbox**: This proxy cannot prevent an upstream MCP subprocess from making outbound network calls, reading arbitrary files, or executing OS commands.
+- **Not a complete enterprise DLP/security gateway**: Pattern-based redaction reduces accidental secret exposure in known formats; it does **not** guarantee zero leakage against unknown or obfuscated credential formats.
+- **Tool metadata is not authorization**: Neither tool names nor `readOnlyHint` are treated as security proofs.
+
+## Enforced Controls (v0.1)
+1. **Separated Policies**:
+   - `executeAllowlist` / `executeDenylist` govern whether a `tools/call` is forwarded to upstream.
+   - `compressAllowlist` governs whether a tool's eligible plain-text response may be compressed (default empty = compress nothing unless explicitly allowed).
+2. **Input Arguments**:
+   - Arguments are either forwarded verbatim or rejected with JSON-RPC error `-32001`; business parameters are never silently mutated.
+3. **Strict Egress Pipeline (`Redact -> Summarize/Index -> Cache`)**:
+   - Raw unredacted text is **never** written to cache or search indexes.
+   - In `strictMode: true`, responses **below** `thresholdBytes` are also redacted.
+   - Full egress redaction covers `result.content`, `result._meta`, `error.message`, `error.data`, upstream `stderr`, and virtual tool (`read_chunk` / `search_output`) responses.
+4. **Line-Number-Preserving Multi-Line Redaction**:
+   - Multi-line PEM private keys are replaced with an equal number of `[REDACTED:PRIVATE_KEY:LINE_k]` lines so original 1-indexed line numbers remain exact across the entire document.
+5. **Scoped Evidence Handles**:
+   - Each `handle_id` is bound to `(sessionId, upstreamId, TTL, maxBytes)`.
+   - Cross-session / cross-upstream reads return `ACCESS_DENIED`.
+   - Expired handles return `HANDLE_EXPIRED`; LRU-evicted handles return `HANDLE_EVICTED`.
+   - Virtual read/search tools **never** re-execute the upstream tool.
+6. **Privacy-Safe Metrics (`stats.jsonl`)**:
+   - Logs ONLY timestamps, session ID, protocol version, tool name, action enum, byte/token counts, redaction count, and latency. Zero bodies, zero arguments, zero credentials.

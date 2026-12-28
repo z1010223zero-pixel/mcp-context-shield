@@ -1,0 +1,28 @@
+# MCP Context Shield v0.1 Example Configuration
+strictMode: true
+failClosedOnUnsupportedContent: false
+thresholdBytes: 4096
+
+# Policy 1: Execution control (empty executeAllowlist = allow all except executeDenylist)
+executeAllowlist: []
+executeDenylist:
+  - execute_sql
+  - write_file
+  - ognl
+  - redefine
+
+# Policy 2: Compression control (ONLY explicitly listed plain-text tools may be compressed)
+compressAllowlist:
+  - fetch_jvm_log
+  - get_logs
+  - read_thread_dump
+
+virtualToolPrefix: "shield_"
+cacheTtlSeconds: 900
+cacheMaxBytes: 16777216
+
+businessPackagePrefixes:
+  - "com.erp."
+  - "com.company."
+
+statsLogPath: "~/.mcp-context-shield/stats.jsonl"

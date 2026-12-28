@@ -1,0 +1,21 @@
+# Roadmap
+
+## Stage 0 — v0.1 Vertical Prototype (Current)
+- [x] Java 21 + Maven multi-module skeleton (`shield-core`, `shield-stdio`, `shield-eval`) pinned to `io.modelcontextprotocol.sdk:mcp-bom:2.2.1`
+- [x] Same-version-in/out Classic (`2025-11-25`) & Modern (`2026-07-28`) `stdio` protocol handler with bidirectional ID isolation
+- [x] Strict single-text compressibility contract & separated execution/compression policies
+- [x] Line-number-preserving multi-line redaction + full egress scrubbing (`content`, `error`, `_meta`, `stderr`, virtual tools)
+- [x] Scoped `EvidenceStore` (session, upstream, TTL, LRU byte cap)
+- [x] Deterministic `JvmLogCompressor` with `INSUFFICIENT_EVIDENCE_WARNING`
+- [x] Offline unit, subprocess integration, and 5-case comparative evaluation tests
+
+## Stage 1 — External & Real-Client Validation (Required Before Any Public Release)
+- [ ] Real client end-to-end receipt (OpenCode / Claude Code / MCP Inspector) logged separately from Mock/Unit runs
+- [ ] Modern (`2026-07-28`) real subprocess upstream test (beyond unit test)
+- [ ] Pinned-version head-to-head benchmark against real `mcp_trunc_proxy` (do not claim superiority before running pinned binary)
+- [ ] Independent audit cycle on `dot-audit` branch (`DOT-REVIEW.md`) with all P0/P1 findings `VERIFIED`
+
+## Stage 2 — Deferred Expansion (Post-Validation Only)
+- [ ] Streamable HTTP transport with explicit resource-server auth boundaries (no blind Bearer Token passthrough)
+- [ ] Optional `spring-boot-starter` for enterprise Spring Boot 3.5+ integration
+- [ ] GraalVM Native Image packaging & CI release workflow
