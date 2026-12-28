@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -1643,5 +1644,180 @@ class ProtocolAndSecurityTest {
             tracker.acceptChunk(line.substring(i, Math.min(line.length(), i + chunkSize)));
         }
         tracker.finishLine();
+    }
+
+    @Test
+    void cs003UnifiedKeyConsistencyAcrossStructuredEncodedAndNestedTextEgress() throws Exception {
+        RedactionEngine engine = new RedactionEngine();
+
+        // 1. Structured JSON path: keys previously missing from SENSITIVE_JSON_KEY (csrf_token, oauth_token, bearer_token)
+        //    and keys shared with text (x-api-key, credentials, authorization, cookie) MUST all be redacted identically
+        var structNode = mapper.readTree(
+                "{\"x-api-key\":\"fake_st_101\",\"credentials\":\"fake_st_102\",\"csrf_token\":\"fake_st_103\",\"oauth_token\":\"fake_st_104\",\"bearer_token\":\"fake_st_105\",\"cause\":\"Caused by: StructuredKeep\"}"
+        );
+        int structCount = engine.redactJsonTree(structNode);
+        assertEquals(5, structCount);
+        String structJson = mapper.writeValueAsString(structNode);
+        for (String frag : List.of("fake_st_101", "fake_st_102", "fake_st_103", "fake_st_104", "fake_st_105")) {
+            assertFalse(structJson.contains(frag), "Structured JSON leaked " + frag);
+        }
+        assertTrue(structJson.contains("Caused by: StructuredKeep"));
+
+        // 2. Raw nested JSON literal in text + escaped JSON + URL-encoded KV/JSON (complete AND truncated)
+        String[] encodedInputs = {
+                "{\"x-api-key\":\"fake_lit_101\",\"credentials\":\"fake_lit_102\",\"csrf_token\":\"fake_lit_103\",\"cause\":\"Caused by: NestedKeep\"}",
+                "{\"x-api-key\":\"fake_lit_trunc_104\\",
+                "\\\"credentials\\\":\\\"fake_esc_101\\\", \\\"x-api-key\\\":\\\"fake_esc_trunc_102\\",
+                "x-api-key%3Dfake_url_101&cause=UrlKeep",
+                "%22credentials%22%3A%22fake_url_102%22,%22cause%22%3A%22UrlJsonKeep%22",
+                "%22authorization%22%3A%22fake_url_trunc_103%2",
+                "credentials=\"fake_kv_101\" x-api-key=fake_kv_102 Caused by: KvKeep"
+        };
+        String[] secretFrags = {
+                "fake_lit_101", "fake_lit_102", "fake_lit_103", "fake_lit_trunc_104",
+                "fake_esc_101", "fake_esc_trunc_102", "fake_url_101", "fake_url_102",
+                "fake_url_trunc_103", "fake_kv_101", "fake_kv_102"
+        };
+        StringBuilder combinedOut = new StringBuilder();
+        for (String in : encodedInputs) {
+            combinedOut.append(engine.redactText(in).redactedText()).append('\n');
+        }
+        String allOut = combinedOut.toString();
+        for (String frag : secretFrags) {
+            assertFalse(allOut.contains(frag), "Nested/encoded representation leaked " + frag + " in: " + allOut);
+        }
+        assertTrue(allOut.contains("Caused by: NestedKeep"));
+        assertTrue(allOut.contains("cause=UrlKeep"));
+        assertTrue(allOut.contains("UrlJsonKeep"));
+        assertTrue(allOut.contains("Caused by: KvKeep"));
+
+        // 3. Negative controls: legitimate closed benign values + adjacent evidence MUST stay intact across all encodings
+        String[] negControls = {
+                "{\"credentials\":\"null\",\"x-api-key\":\"ok\",\"cause\":\"Caused by: BenignNested\"}",
+                "password%3Dnull&x-api-key%3Dok&cause=BenignUrl",
+                "%22credentials%22%3A%22null%22,%22cause%22%3A%22BenignUrlJson%22"
+        };
+        for (String neg : negControls) {
+            assertEquals(neg, engine.redactText(neg).redactedText(), "Benign negative control altered: " + neg);
+        }
+
+        // 4. Multi-egress verification (compressed tools/call + shield_read_chunk 1-to-1 lines, error/_meta, stderr)
+        StringBuilder logPayload = new StringBuilder();
+        logPayload.append("2026-12-29 WARN nested={\"x-api-key\":\"fake_eg_101\",\"cause\":\"Caused by: Line1Keep\"}\n");
+        logPayload.append("2026-12-29 WARN url=credentials%3Dfake_eg_102&cause=Line2Keep\n");
+        logPayload.append("2026-12-29 ERROR {\"credentials\":\"null\"} Caused by: java.sql.SQLTimeoutException: cs003-consistent\n");
+        for (int i = 0; i < 60; i++) {
+            logPayload.append("2026-12-29 INFO filler line ").append(i).append(" padding_for_compression_threshold\n");
+        }
+        ShieldConfig cfg = strictConfig(null, Set.of("get_logs"), true);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, engine, new EvidenceStore(300, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.example.")),
+                new StatsLogger(null), "sess-cs003-consist", "up-cs003-consist"
+        );
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_logs\"}]}}");
+
+        String summary = invokeToolAndGetText(handler, 3, "get_logs", logPayload.toString());
+        assertFalse(summary.contains("fake_eg_101"));
+        assertFalse(summary.contains("fake_eg_102"));
+        assertTrue(summary.contains("SQLTimeoutException: cs003-consistent"));
+
+        String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+        McpProtocolHandler.Action chunkAct = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":1,\"end_line\":3}}}"
+        );
+        String chunkText = mapper.readTree(chunkAct.respondToClient()).path("result").path("content").get(0).path("text").asText();
+        assertFalse(chunkText.contains("fake_eg_101"));
+        assertFalse(chunkText.contains("fake_eg_102"));
+        assertTrue(chunkText.contains("1: 2026-12-29 WARN nested={\"x-api-key\":\"[REDACTED:KV_SECRET]\",\"cause\":\"Caused by: Line1Keep\"}"));
+        assertTrue(chunkText.contains("2: 2026-12-29 WARN url=credentials%3D[REDACTED:KV_SECRET]&cause=Line2Keep"));
+        assertTrue(chunkText.contains("3: 2026-12-29 ERROR {\"credentials\":\"null\"} Caused by: java.sql.SQLTimeoutException: cs003-consistent"));
+    }
+
+    @Test
+    void cs006AdjacentMultiTransitionsIntermediateTraceAndNextLineFidelity() {
+        RedactionEngine engine = new RedactionEngine();
+        int[] chunkSizes = {1, 2, 3, 5, 7, 13, 31, 64, 128, 256, 10000};
+
+        // Case 1: Zero-gap 4 adjacent transitions starting from false -> [true, false, true, false], final=false
+        String fourAdj = "-----BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY----------END EC PRIVATE KEY-----";
+        assertChunkTraceMatchesWholeLine(engine, false, fourAdj, List.of(true, false, true, false), false, chunkSizes);
+
+        // Case 2: Zero-gap 5 adjacent transitions ending in truncated EOL BEGIN -> [true, false, true, false, true], final=true
+        String fiveAdjEol = "-----BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY----------END EC PRIVATE KEY----------BEGIN RSA PRIVATE KEY---";
+        assertChunkTraceMatchesWholeLine(engine, false, fiveAdjEol, List.of(true, false, true, false, true), true, chunkSizes);
+
+        // Case 3: Starting IN block (true): adjacent END + BEGIN + END -> [false, true, false], final=false
+        String exitReenterExit = "-----END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY----------END EC PRIVATE KEY-----";
+        assertChunkTraceMatchesWholeLine(engine, true, exitReenterExit, List.of(false, true, false), false, chunkSizes);
+
+        // Case 4: Starting IN block (true): adjacent END + BEGIN + END + BEGIN -> [false, true, false, true], final=true
+        String exitReenterExitReenter = "-----END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY----------END EC PRIVATE KEY----------BEGIN RSA PRIVATE KEY-----";
+        assertChunkTraceMatchesWholeLine(engine, true, exitReenterExitReenter, List.of(false, true, false, true), true, chunkSizes);
+
+        // Case 5 (Negative control): Lookalike KEYWORD flanking real BEGIN+END -> [true, false], final=false
+        String flankedLookalike = "-----BEGIN RSA PRIVATE KEYWORD----------BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEYWORD-----";
+        assertChunkTraceMatchesWholeLine(engine, false, flankedLookalike, List.of(true, false), false, chunkSizes);
+
+        // Case 6: Staying IN block across an oversized body line increments privateKeyLineIndex identically to whole-line
+        RedactionEngine.StreamingLineRedactor wholeStay = engine.newStreamingLineRedactor();
+        wholeStay.redactStreamLine("-----BEGIN RSA PRIVATE KEY-----");
+        wholeStay.redactStreamLine("BODY_ONLY_LINE_NO_TRANSITION".repeat(15));
+        int expectedLineIdx = wholeStay.getPrivateKeyLineIndex();
+
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor chunkStay = engine.newStreamingLineRedactor();
+            chunkStay.redactStreamLine("-----BEGIN RSA PRIVATE KEY-----");
+            runChunkedLine(chunkStay, "BODY_ONLY_LINE_NO_TRANSITION".repeat(15), size);
+            assertTrue(chunkStay.isInPrivateKeyBlock());
+            assertEquals(expectedLineIdx, chunkStay.getPrivateKeyLineIndex(), "Line index drift at chunkSize=" + size);
+            assertEquals("[REDACTED:PRIVATE_KEY:LINE_3]", chunkStay.redactStreamLine("-----END RSA PRIVATE KEY-----"));
+            assertEquals("Caused by: safe_after_stay", chunkStay.redactStreamLine("Caused by: safe_after_stay"));
+        }
+    }
+
+    private static void assertChunkTraceMatchesWholeLine(
+            RedactionEngine engine,
+            boolean startInBlock,
+            String line,
+            List<Boolean> expectedTrace,
+            boolean expectedFinalState,
+            int[] chunkSizes
+    ) {
+        // Whole-line reference
+        RedactionEngine.StreamingLineRedactor whole = engine.newStreamingLineRedactor();
+        if (startInBlock) {
+            whole.redactStreamLine("-----BEGIN RSA PRIVATE KEY-----");
+        }
+        List<Boolean> wholeTrace = new ArrayList<>();
+        whole.setStateTransitionObserver(wholeTrace::add);
+        whole.redactStreamLine(line);
+        assertEquals(expectedTrace, wholeTrace, "Whole-line intermediate trace mismatch");
+        assertEquals(expectedFinalState, whole.isInPrivateKeyBlock(), "Whole-line final state mismatch");
+
+        // Every chunk size must produce IDENTICAL intermediate trace, final state, and next-line behavior
+        for (int size : chunkSizes) {
+            RedactionEngine.StreamingLineRedactor r = engine.newStreamingLineRedactor();
+            if (startInBlock) {
+                r.redactStreamLine("-----BEGIN RSA PRIVATE KEY-----");
+            }
+            List<Boolean> trace = new ArrayList<>();
+            r.setStateTransitionObserver(trace::add);
+            runChunkedLine(r, line, size);
+            assertEquals(expectedTrace, trace, "Intermediate trace mismatch at chunkSize=" + size);
+            assertEquals(expectedFinalState, r.isInPrivateKeyBlock(), "Final state mismatch at chunkSize=" + size);
+            assertEquals(whole.getPrivateKeyLineIndex(), r.getPrivateKeyLineIndex(), "LineIndex mismatch at chunkSize=" + size);
+            if (!expectedFinalState) {
+                assertEquals("Caused by: normal_evidence_next", r.redactStreamLine("Caused by: normal_evidence_next"));
+            } else {
+                assertEquals("[REDACTED:PRIVATE_KEY:LINE_2]", r.redactStreamLine("FAKE_NEXT_SECRET_BODY"));
+                assertEquals("[REDACTED:PRIVATE_KEY:LINE_3]", r.redactStreamLine("-----END RSA PRIVATE KEY-----"));
+                assertEquals("Caused by: recovered_next_evidence", r.redactStreamLine("Caused by: recovered_next_evidence"));
+            }
+        }
     }
 }

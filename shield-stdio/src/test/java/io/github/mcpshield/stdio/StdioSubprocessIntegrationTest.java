@@ -1255,4 +1255,53 @@ class StdioSubprocessIntegrationTest {
         assertTrue(lines.get(4).contains("[REDACTED:PRIVATE_KEY:LINE_3]"), "Expected line 5 END redacted: " + lines.get(4));
         assertTrue(lines.get(5).contains("Caused by: recovered-after-eol-begin"), "Expected line 6 recovered: " + lines.get(5));
     }
+
+    @Test
+    void cs006OversizedStderrAdjacentMultiTransitionsAndNextLineRecovery() throws Exception {
+        // Real subprocess test for zero-gap adjacent multi-transitions inside oversized stderr lines:
+        // Line 1: oversized BEGIN1+END1+BEGIN2+END2 (zero gap) -> ends closed; Line 2 normal evidence passes intact
+        // Line 3: oversized BEGIN1+END1+BEGIN2 (zero gap) -> ends open; Line 4 secret body redacted as LINE_2
+        // Line 5: oversized END2+BEGIN3+END3 (zero gap) -> exits, re-enters, exits -> ends closed; Line 6 normal evidence recovers
+        String serverPy = """
+                import sys, json
+                sys.stderr.write(("A" * 115) + "-----BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY----------END EC PRIVATE KEY-----" + ("B" * 40) + "\\n")
+                sys.stderr.write("Caused by: safe-after-four-adjacent-transitions\\n")
+                sys.stderr.write(("C" * 115) + "-----BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY----------BEGIN EC PRIVATE KEY-----" + ("D" * 40) + "\\n")
+                sys.stderr.write("FAKE_ADJACENT_SECRET_BODY_888\\n")
+                sys.stderr.write(("E" * 115) + "-----END EC PRIVATE KEY----------BEGIN RSA PRIVATE KEY----------END RSA PRIVATE KEY-----" + ("F" * 40) + "\\n")
+                sys.stderr.write("Caused by: recovered-after-exit-reenter-exit\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 2048, 128
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "proxyErr=" + errText);
+        assertFalse(errText.contains("FAKE_ADJACENT_SECRET_BODY_888"), "Secret body leaked after adjacent transitions!");
+
+        List<String> lines = errText.lines().filter(l -> l.startsWith("[upstream-stderr] ")).toList();
+        assertEquals(6, lines.size(), "Expected 6 logical stderr lines, got: " + lines);
+        assertTrue(lines.get(0).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(1).contains("Caused by: safe-after-four-adjacent-transitions"), "Line 2 should pass intact: " + lines.get(1));
+        assertTrue(lines.get(2).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(3).contains("[REDACTED:PRIVATE_KEY:LINE_2]"), "Line 4 should be redacted: " + lines.get(3));
+        assertTrue(lines.get(4).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(lines.get(5).contains("Caused by: recovered-after-exit-reenter-exit"), "Line 6 should recover cleanly: " + lines.get(5));
+    }
 }
