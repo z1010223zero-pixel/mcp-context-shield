@@ -116,9 +116,12 @@ public final class McpProtocolHandler {
     private final AtomicLong nextChainId = new AtomicLong(1L);
     private final Map<String, ToolMeta> knownTools = new ConcurrentHashMap<>();
     private final Set<String> observedUpstreamToolNames = ConcurrentHashMap.newKeySet();
+    static final int DEFAULT_MAX_ACTIVE_PAGINATION_CHAINS = 64;
+    private final int maxActivePaginationChains;
     private final Map<String, PaginationChain> activePaginationChains = new HashMap<>();
     private final Map<String, PaginationChain> inFlightCursorOwners = new HashMap<>();
     private final Set<String> ambiguousCursors = new HashSet<>();
+    private boolean paginationCapacityExhausted = false;
 
     private volatile String detectedProtocol = "unknown";
     private volatile String readChunkToolName;
@@ -133,6 +136,19 @@ public final class McpProtocolHandler {
             String sessionId,
             String upstreamId
     ) {
+        this(config, redactor, store, compressor, stats, sessionId, upstreamId, DEFAULT_MAX_ACTIVE_PAGINATION_CHAINS);
+    }
+
+    McpProtocolHandler(
+            ShieldConfig config,
+            RedactionEngine redactor,
+            EvidenceStore store,
+            JvmLogCompressor compressor,
+            StatsLogger stats,
+            String sessionId,
+            String upstreamId,
+            int maxActivePaginationChains
+    ) {
         this.config = config;
         this.redactor = redactor;
         this.store = store;
@@ -140,6 +156,7 @@ public final class McpProtocolHandler {
         this.stats = stats;
         this.sessionId = sessionId;
         this.upstreamId = upstreamId;
+        this.maxActivePaginationChains = Math.max(1, maxActivePaginationChains);
         this.readChunkToolName = config.virtualToolPrefix() + "read_chunk";
         this.searchToolName = config.virtualToolPrefix() + "search_output";
     }
@@ -426,6 +443,7 @@ public final class McpProtocolHandler {
             activePaginationChains.clear();
             inFlightCursorOwners.clear();
             ambiguousCursors.clear();
+            paginationCapacityExhausted = false;
         }
     }
 
@@ -562,14 +580,11 @@ public final class McpProtocolHandler {
                     }
 
                     if (hasMorePages) {
-                        // Bound concurrent chains map to avoid unbounded growth
-                        if (activePaginationChains.size() > 64) {
-                            activePaginationChains.clear();
-                        }
-                        if (ambiguousCursors.contains(nextCursor)
+                        if (paginationCapacityExhausted
+                                || ambiguousCursors.contains(nextCursor)
                                 || activePaginationChains.containsKey(nextCursor)
                                 || inFlightCursorOwners.containsKey(nextCursor)) {
-                            // Cursor ambiguity across active OR in-flight chains -> conservatively invalidate all
+                            // Cursor ambiguity across active/in-flight/evicted chains -> conservatively invalidate all
                             chain.invalidated = true;
                             PaginationChain existingActive = activePaginationChains.remove(nextCursor);
                             if (existingActive != null) {
@@ -579,17 +594,49 @@ public final class McpProtocolHandler {
                             if (existingInFlight != null) {
                                 existingInFlight.invalidated = true;
                             }
-                            ambiguousCursors.add(nextCursor);
+                            if (ambiguousCursors.size() < maxActivePaginationChains * 4) {
+                                ambiguousCursors.add(nextCursor);
+                            } else {
+                                paginationCapacityExhausted = true;
+                            }
                         } else {
-                            activePaginationChains.put(nextCursor, chain);
+                            // Conservative capacity reclamation: invalidate all evicted chains and preserve their
+                            // cursors as ambiguous so evicted cursors can never be hijacked to publish mixed catalogs.
+                            if (activePaginationChains.size() >= maxActivePaginationChains) {
+                                for (Map.Entry<String, PaginationChain> evicted : activePaginationChains.entrySet()) {
+                                    evicted.getValue().invalidated = true;
+                                    if (ambiguousCursors.size() < maxActivePaginationChains * 4) {
+                                        ambiguousCursors.add(evicted.getKey());
+                                    } else {
+                                        paginationCapacityExhausted = true;
+                                    }
+                                }
+                                activePaginationChains.clear();
+                            }
+                            if (paginationCapacityExhausted) {
+                                chain.invalidated = true;
+                                for (PaginationChain inFlight : inFlightCursorOwners.values()) {
+                                    if (inFlight != null) {
+                                        inFlight.invalidated = true;
+                                    }
+                                }
+                            } else {
+                                activePaginationChains.put(nextCursor, chain);
+                            }
                         }
                     } else {
-                        // Atomically publish ONLY a verified, non-invalidated complete send-time-bound chain
-                        knownTools.clear();
-                        knownTools.putAll(chain.tools);
-                        observedUpstreamToolNames.clear();
-                        observedUpstreamToolNames.addAll(chain.upstreamNames);
-                        resolveVirtualToolCollision();
+                        boolean singlePageCleanRefresh = (pending.listRequestCursor() == null);
+                        if (singlePageCleanRefresh || !paginationCapacityExhausted) {
+                            // Atomically publish ONLY a verified, non-invalidated complete send-time-bound chain
+                            knownTools.clear();
+                            knownTools.putAll(chain.tools);
+                            observedUpstreamToolNames.clear();
+                            observedUpstreamToolNames.addAll(chain.upstreamNames);
+                            if (singlePageCleanRefresh) {
+                                paginationCapacityExhausted = false;
+                            }
+                            resolveVirtualToolCollision();
+                        }
                     }
                 }
                 // Inject virtual tools ONLY on the final page (when nextCursor is absent/null)

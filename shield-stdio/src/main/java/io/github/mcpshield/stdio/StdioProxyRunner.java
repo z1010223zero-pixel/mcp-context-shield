@@ -221,16 +221,19 @@ public final class StdioProxyRunner {
                     new InputStreamReader(upstream.getErrorStream(), StandardCharsets.UTF_8))) {
                 BoundedLine bounded;
                 while ((bounded = readLineBounded(errReader, maxStderrLineChars, false, stderrDrainCap)) != null) {
+                    // Always feed the bounded prefix through stderrRedactor to preserve cross-line PEM state,
+                    // but on oversized/truncated lines NEVER emit partial raw/scrubbed body text (which could
+                    // leak a secret fragment straddling the cutoff). Emit only a body-free conservative placeholder.
                     String scrubbed = stderrRedactor.redactStreamLine(bounded.content());
                     if (bounded.unterminatedOverflow()) {
-                        proxyErr.println("[upstream-stderr] " + scrubbed
-                                + " [truncated unterminated oversized stderr line after "
+                        proxyErr.println("[upstream-stderr] [REDACTED:UNTERMINATED_OVERSIZED_STDERR_LINE_OMITTED] "
+                                + "[truncated unterminated oversized stderr line after "
                                 + bounded.totalCharsRead() + " chars; suppressing further stderr]");
                         break;
                     }
                     if (bounded.oversized()) {
-                        proxyErr.println("[upstream-stderr] " + scrubbed
-                                + " [truncated oversized stderr line: " + bounded.totalCharsRead() + " chars]");
+                        proxyErr.println("[upstream-stderr] [REDACTED:OVERSIZED_STDERR_LINE_OMITTED] "
+                                + "[truncated oversized stderr line: " + bounded.totalCharsRead() + " chars]");
                     } else {
                         proxyErr.println("[upstream-stderr] " + scrubbed);
                     }

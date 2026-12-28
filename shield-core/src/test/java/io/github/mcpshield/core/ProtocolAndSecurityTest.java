@@ -1236,4 +1236,146 @@ class ProtocolAndSecurityTest {
         ).respondToClient();
         assertTrue(resp7.contains("handle_id: "), "Recovered pagination chain reusing C_RECOVER after error/malformed response must publish");
     }
+
+    @Test
+    void cs003MalformedUnclosedEscapedAndFragmentLevelControlsAcrossAllEgress(@TempDir Path tmp) throws Exception {
+        Path statsPath = tmp.resolve("cs003-malformed-fragments.jsonl");
+        RedactionEngine redactor = new RedactionEngine();
+        ShieldConfig cfg = strictConfig(statsPath, Set.of("get_logs"), false);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(statsPath), "s-cs003-frag", "u-1"
+        );
+
+        String sample = String.join("\n",
+                "L1 escaped password=\"FRAG_Q1 \\\"FRAG_Q2\\\" FRAG_Q3\" ORDER_OK_200",
+                "L2 escapedJson \\\"api_key\\\":\\\"FRAG_ESCJSON_A\\\" keep_field=yes",
+                "L3 unclosed token=\"FRAG_UNCLOSED_A FRAG_UNCLOSED_B",
+                "L4 shortBearer Bearer FRAG_SHORT_B1 status=healthy",
+                "L5 negControls password=null token=false Bearer none",
+                "L6 \tat com.erp.billing.InvoiceService.issue(InvoiceService.java:202)",
+                "L7 -----BEGIN RSA PRIVATE KEY",
+                "L8 FRAG_PEM_TRUNC_BODY_999"
+        );
+        List<String> forbiddenFragments = List.of(
+                "FRAG_Q1", "FRAG_Q2", "FRAG_Q3", "FRAG_ESCJSON_A",
+                "FRAG_UNCLOSED_A", "FRAG_UNCLOSED_B", "FRAG_SHORT_B1", "FRAG_PEM_TRUNC_BODY_999"
+        );
+
+        // 1. Direct redactor check: zero fragments leaked, exact 1-to-1 line count, positive normal text preserved
+        RedactionEngine.RedactionResult direct = redactor.redactText(sample);
+        for (String frag : forbiddenFragments) {
+            assertFalse(direct.redactedText().contains(frag), "Direct redact leaked fragment: " + frag);
+        }
+        assertTrue(direct.redactedText().contains("ORDER_OK_200"));
+        assertTrue(direct.redactedText().contains("keep_field=yes"));
+        assertTrue(direct.redactedText().contains("status=healthy"));
+        assertTrue(direct.redactedText().contains("password=null token=false Bearer none"));
+        assertTrue(direct.redactedText().contains("InvoiceService.java:202"));
+        assertEquals(8, direct.redactedText().split("\n", -1).length);
+
+        // 2. Full compressed pipeline: summary + shield_read_chunk + shield_search_output + error + stats.jsonl
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"get_logs\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        StringBuilder bigLog = new StringBuilder();
+        for (int i = 1; i <= 25; i++) {
+            bigLog.append("2026-12-28 INFO filler line ").append(i).append(" ").append("x".repeat(30)).append("\n");
+        }
+        bigLog.append(sample);
+
+        String summary = invokeToolAndGetText(handler, 2, "get_logs", bigLog.toString());
+        assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+        for (String frag : forbiddenFragments) {
+            assertFalse(summary.contains(frag), "Summary leaked fragment: " + frag);
+        }
+        String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+
+        String chunkOut = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":26,\"limit\":10}}}"
+        ).respondToClient();
+        for (String frag : forbiddenFragments) {
+            assertFalse(chunkOut.contains(frag), "read_chunk leaked fragment: " + frag);
+        }
+        assertTrue(chunkOut.contains("ORDER_OK_200"));
+        assertTrue(chunkOut.contains("L31: L6"));
+        assertTrue(chunkOut.contains("InvoiceService.java:202"));
+
+        String searchOut = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_search_output\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"query\":\"ORDER_OK_200\"}}}"
+        ).respondToClient();
+        assertTrue(searchOut.contains("Match at L26"));
+        for (String frag : forbiddenFragments) {
+            assertFalse(searchOut.contains(frag), "search_output leaked fragment: " + frag);
+        }
+
+        String statsContent = Files.readString(statsPath);
+        for (String frag : forbiddenFragments) {
+            assertFalse(statsContent.contains(frag), "stats.jsonl leaked fragment: " + frag);
+        }
+    }
+
+    @Test
+    void cs004CapacityPressureEvictionPreservesInvalidationAllowsCleanRecoveryAndSequentialReuse() throws Exception {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 128,
+                Set.of(), Set.of(), Set.of("tool_seq", "tool_evicted", "tool_fresh", "tool_gen2"),
+                "shield_", 900L, 1024 * 1024L,
+                List.of("com.erp."), null
+        );
+        // Small explicit pagination capacity = 2 to exercise capacity reclamation deterministically
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(900L, 1024 * 1024L),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null), "s-cs004-cap", "up-1", 2
+        );
+        String payload = "2026-12-28 INFO filler line\n".repeat(40);
+
+        // 1. Normal sequential reuse of the same cursor "C_SEQ" across two complete discoveries MUST succeed both times
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"other_1\"}],\"nextCursor\":\"C_SEQ\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_SEQ\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"tool_seq\"}]}}");
+        assertTrue(invokeToolAndGetText(handler, 3, "tool_seq", payload).contains("handle_id: "));
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[{\"name\":\"other_2\"}],\"nextCursor\":\"C_SEQ\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_SEQ\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[{\"name\":\"tool_seq\"}]}}");
+        assertTrue(invokeToolAndGetText(handler, 6, "tool_seq", payload).contains("handle_id: "));
+
+        // 2. Fill capacity (2 active chains: C_EV1, C_EV2), then trigger conservative eviction with a 3rd chain C_FRESH
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"tools\":[{\"name\":\"tool_evicted\"}],\"nextCursor\":\"C_EV1\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[{\"name\":\"tool_evicted\"}],\"nextCursor\":\"C_EV2\"}}");
+        // 3rd concurrent chain evicts C_EV1 & C_EV2 -> both MUST be invalidated and marked ambiguous!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"tools\":[{\"name\":\"other_3\"}],\"nextCursor\":\"C_FRESH\"}}");
+
+        // Attempting to continue evicted C_EV1 OR re-emitting C_EV1 in the same generation MUST NOT publish tool_evicted
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_EV1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":13,\"result\":{\"tools\":[{\"name\":\"tool_evicted\"}]}}");
+        assertFalse(invokeToolAndGetText(handler, 14, "tool_evicted", payload).contains("handle_id: "));
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":15,\"result\":{\"tools\":[{\"name\":\"tool_evicted\"}],\"nextCursor\":\"C_EV1\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_EV1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":16,\"result\":{\"tools\":[{\"name\":\"tool_evicted\"}]}}");
+        assertFalse(invokeToolAndGetText(handler, 17, "tool_evicted", payload).contains("handle_id: "));
+
+        // Legitimate fresh chain C_FRESH completes and publishes cleanly!
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_FRESH\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"tools\":[{\"name\":\"tool_fresh\"}]}}");
+        assertTrue(invokeToolAndGetText(handler, 19, "tool_fresh", payload).contains("handle_id: "));
+        assertFalse(invokeToolAndGetText(handler, 20, "tool_evicted", payload).contains("handle_id: "));
+
+        // 3. After tools/list_changed (new generation), even C_EV1 can be cleanly used again
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"tools\":[{\"name\":\"other_4\"}],\"nextCursor\":\"C_EV1\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/list\",\"params\":{\"cursor\":\"C_EV1\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"tools\":[{\"name\":\"tool_gen2\"}]}}");
+        assertTrue(invokeToolAndGetText(handler, 23, "tool_gen2", payload).contains("handle_id: "));
+    }
 }

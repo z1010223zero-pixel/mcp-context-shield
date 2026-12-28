@@ -1088,4 +1088,60 @@ class StdioSubprocessIntegrationTest {
         assertFalse(floodErrText.contains("DUMMY_FLOOD_SECRET_001"));
         assertTrue(floodErrText.contains("[truncated unterminated oversized stderr line after"));
     }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs006TruncatedStderrOmitsPartialBodyPreservesPemStateAndRecoversNextLine() throws Exception {
+        // Oversized line starts a PEM block AND contains synthetic secret fragments in prefix, straddling 128-char cutoff, and tail.
+        // Subsequent lines verify cross-line PEM redaction state is preserved and the next normal line after END recovers cleanly.
+        String serverPy = """
+                import sys, json
+                prefix = "-----BEGIN PRIVATE KEY----- FRAG_PRE_111 " + ("a" * 68) + "Bearer FRAG_STRAD_HEAD"
+                tail = "FRAG_STRAD_TAIL " + ("b" * 200) + " password=FRAG_TAIL_999"
+                sys.stderr.write(prefix + tail + "\\n")
+                sys.stderr.write("FRAG_PEM_FOLLOW_BODY_222\\n")
+                sys.stderr.write("-----END PRIVATE KEY-----\\n")
+                sys.stderr.write("NEXT_REAL_AFTER_PEM_OK Bearer FRAG_NEXT_SECRET_333\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(
+                ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 2048, 128
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        assertEquals(0, code);
+
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        // Fragment-level negative assertions: ZERO partial/prefix/straddle/tail/PEM/next-line secret fragments may appear
+        for (String frag : List.of(
+                "FRAG_PRE_111", "FRAG_STRAD_HEAD", "FRAG_STRAD_TAIL",
+                "FRAG_TAIL_999", "FRAG_PEM_FOLLOW_BODY_222", "FRAG_NEXT_SECRET_333"
+        )) {
+            assertFalse(errText.contains(frag), "proxyErr leaked fragment: " + frag);
+        }
+
+        List<String> upstreamStderrLines = errText.lines()
+                .filter(l -> l.startsWith("[upstream-stderr] "))
+                .toList();
+        assertEquals(4, upstreamStderrLines.size(), "Expected 4 logical stderr lines, got: " + upstreamStderrLines);
+        assertTrue(upstreamStderrLines.get(0).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
+        assertTrue(upstreamStderrLines.get(1).contains("[REDACTED:PRIVATE_KEY:LINE_2]"));
+        assertTrue(upstreamStderrLines.get(2).contains("[REDACTED:PRIVATE_KEY:LINE_3]"));
+        assertTrue(upstreamStderrLines.get(3).contains("NEXT_REAL_AFTER_PEM_OK"));
+        assertTrue(upstreamStderrLines.get(3).contains("[REDACTED:BEARER_TOKEN]"));
+    }
 }
