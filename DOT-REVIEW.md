@@ -121,3 +121,13 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - CS001/002/005/007 维持限定 VERIFIED，#2 closed。#1/4 已补防御性验收并保持 OPEN，#2/3 closed。真实外部客户、同预算公平竞品对照、真实 Agent 诊断仍未验收。
 
 本轮仅更新独立审计文档和已有 Issue，未改开发分支。
+
+## 审核记录 010 · 2026-12-29 03:31（UTC+8）
+
+审核对象：[main@1d9a73e](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/1d9a73e7870905a8621978930fa17fc0a56701fb)，完整 SHA `1d9a73e7870905a8621978930fa17fc0a56701fb`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，5 文件；保护和审计链核实。[精确 CI 52360738533/job161951754210](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52360738533/job/161951754210) exact checkout，JDK21，28 core+1 SDK+15 subprocess+4 CLI+1 eval=49/49，零失败/跳过，shaded JAR 成功。未本地重跑或攻防/负载测试。
+
+- **CS-003 · P1 · PARTIAL/OPEN**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：部分编码单元截断边界、合法普通完整字段和各所测出口正反对照实质通过。剩余严格脱敏覆盖的一致性：相同敏感字段在结构化值、编码前后及嵌套文本表示应有相同安全边界，不能以结构化路径推导全文本覆盖。补合成正常/截断及受影响出口的保真回归。未观察实际泄露，不公开未修复触发细节。
+- **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：明确识别长度、有界 overlap、真实行尾处理、普通切分和下一行恢复已由 core 与实际子进程测试覆盖。相邻多次状态变更的整行与不同分割解析仍需一致，不仅核对最终状态，亦需中间状态及下一行安全/普通证据保真回归。源码路径判断，未观察实际泄露或耗尽。
+- CS001/002/004/005/007 原范围维持 VERIFIED，#2/3 closed；#1/4 已补验收评论并保留 OPEN。真实外部客户端、固定公平竞品/同预算与实际 Agent 诊断仍未验；不作发布或全安全结论。
+
+本轮仅更新独立审计文档与既有 Issue。
