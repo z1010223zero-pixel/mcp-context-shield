@@ -23,12 +23,20 @@ public final class EvidenceStore {
 
     public enum Status {
         OK,
+        OVER_CAPACITY,
         ACCESS_DENIED,
         HANDLE_EXPIRED,
         HANDLE_EVICTED,
         HANDLE_NOT_FOUND,
         INVALID_QUERY
     }
+
+    public record StoreResult(
+            Status status,
+            String handleId,
+            long payloadBytes,
+            long maxBytes
+    ) {}
 
     public record ReadResult(
             Status status,
@@ -87,11 +95,21 @@ public final class EvidenceStore {
         this.clock = clock;
     }
 
-    public synchronized String storeRedacted(String sessionId, String upstreamId, String toolName, String redactedText) {
+    /**
+     * Stores ALREADY-REDACTED text under a session-scoped handle.
+     * If the single payload exceeds maxBytes, rejects caching BEFORE any LRU eviction so existing
+     * valid entries remain intact and no misleading handle is returned.
+     */
+    public synchronized StoreResult storeRedacted(String sessionId, String upstreamId, String toolName, String redactedText) {
         purgeExpiredLocked();
-        String handleId = "ev_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String normalized = redactedText == null ? "" : redactedText;
         long bytes = normalized.getBytes(StandardCharsets.UTF_8).length;
+
+        if (bytes > maxBytes) {
+            return new StoreResult(Status.OVER_CAPACITY, null, bytes, maxBytes);
+        }
+
+        String handleId = "ev_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         List<String> lines = List.of(normalized.split("\n", -1));
         Instant expiresAt = clock.instant().plusSeconds(ttlSeconds);
 
@@ -104,15 +122,9 @@ public final class EvidenceStore {
             it.remove();
         }
 
-        if (bytes > maxBytes) {
-            // Single entry exceeds total cap: reject caching rather than overflowing memory
-            recordTombstone(evictedHandles, handleId);
-            return handleId;
-        }
-
         entries.put(handleId, new Entry(handleId, sessionId, upstreamId, toolName, lines, bytes, expiresAt));
         currentBytes += bytes;
-        return handleId;
+        return new StoreResult(Status.OK, handleId, bytes, maxBytes);
     }
 
     public synchronized ReadResult readChunk(String sessionId, String upstreamId, String handleId,
@@ -261,6 +273,7 @@ public final class EvidenceStore {
             case HANDLE_EXPIRED -> "Handle expired (TTL exceeded): " + handleId;
             case HANDLE_EVICTED -> "Handle evicted due to cache capacity limit: " + handleId;
             case HANDLE_NOT_FOUND -> "Handle not found: " + handleId;
+            case OVER_CAPACITY -> "Payload exceeded cache capacity limit and was not stored";
             default -> status.name();
         };
     }

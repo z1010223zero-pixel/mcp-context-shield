@@ -58,7 +58,9 @@ class ComparativeEvalTest {
 
             // Shield v0.1: redact FIRST -> store -> JVM compress -> verify 1 chunk at expectedRootCauseLine
             RedactionEngine.RedactionResult red = redactor.redactText(fc.rawLog());
-            String handle = store.storeRedacted("eval_sess", "eval_up", "fetch_log", red.redactedText());
+            EvidenceStore.StoreResult stored = store.storeRedacted("eval_sess", "eval_up", "fetch_log", red.redactedText());
+            assertEquals(EvidenceStore.Status.OK, stored.status(), "Store failed for " + fc.id());
+            String handle = stored.handleId();
             JvmLogCompressor.CompressionOutput comp = compressor.compress(
                     red.redactedText(), handle, red.redactionCount(), "shield_read_chunk", "shield_search_output"
             );

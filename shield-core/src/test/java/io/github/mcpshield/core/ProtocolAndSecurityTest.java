@@ -21,6 +21,10 @@ class ProtocolAndSecurityTest {
     private final ObjectMapper mapper = new ObjectMapper();
 
     private ShieldConfig strictConfig(Path statsPath, Set<String> compressAllow, boolean failClosed) {
+        return strictConfig(statsPath, compressAllow, failClosed, 1024 * 1024L);
+    }
+
+    private ShieldConfig strictConfig(Path statsPath, Set<String> compressAllow, boolean failClosed, long cacheMaxBytes) {
         return new ShieldConfig(
                 true,
                 failClosed,
@@ -30,7 +34,7 @@ class ProtocolAndSecurityTest {
                 compressAllow,
                 "shield_",
                 60L,
-                1024 * 1024L,
+                cacheMaxBytes,
                 List.of("com.erp."),
                 statsPath != null ? statsPath.toString() : null
         );
@@ -242,36 +246,36 @@ class ProtocolAndSecurityTest {
                 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_logs","arguments":{}}}
                 """.trim());
         JsonNode smallOut = mapper.readTree(handler.onUpstreamMessage("""
-                {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Authorization: Bearer secret_token_123456789012345"}],"_meta":{"trace":"password=MySecret999"}}}
+                {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Authorization: Bearer DUMMY_TOKEN_PLACEHOLDER_0001"}],"_meta":{"trace":"password=DUMMY_PASS_PLACEHOLDER_0001"}}}
                 """).respondToClient());
         String smallText = smallOut.path("result").path("content").get(0).path("text").asText();
-        assertFalse(smallText.contains("secret_token_123456789012345"));
-        assertFalse(smallOut.path("result").path("_meta").path("trace").asText().contains("MySecret999"));
+        assertFalse(smallText.contains("DUMMY_TOKEN_PLACEHOLDER_0001"));
+        assertFalse(smallOut.path("result").path("_meta").path("trace").asText().contains("DUMMY_PASS_PLACEHOLDER_0001"));
 
         // Error response egress redaction (error.message + error.data)
         handler.onClientMessage("""
                 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_logs","arguments":{}}}
                 """.trim());
         JsonNode errOut = mapper.readTree(handler.onUpstreamMessage("""
-                {"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"DB failed jdbc:postgresql://admin:TopSecretPass@10.0.0.1/erp","data":{"token":"ghp_1234567890abcdefghijklmno"}}}
+                {"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"DB failed jdbc:postgresql://demo:DUMMY_DB_PASS_0001@127.0.0.1/demo","data":{"token":"ghp_DUMMYPLACEHOLDER0000000000001"}}}
                 """).respondToClient());
-        assertFalse(errOut.toString().contains("TopSecretPass"));
-        assertFalse(errOut.toString().contains("ghp_1234567890abcdefghijklmno"));
+        assertFalse(errOut.toString().contains("DUMMY_DB_PASS_0001"));
+        assertFalse(errOut.toString().contains("ghp_DUMMYPLACEHOLDER0000000000001"));
 
-        // Multi-line PEM private key at lines 4..8, root cause at line 25 -> line 25 MUST stay L25 after redaction!
+        // Multi-line fictional PEM private key at lines 4..8, root cause at line 25 -> line 25 MUST stay L25!
         StringBuilder log = new StringBuilder();
-        log.append("2026-12-28 10:00:01 INFO start\n");           // L1
-        log.append("2026-12-28 10:00:02 INFO loading cert\n");    // L2
-        log.append("DEBUG cert dump:\n");                         // L3
-        log.append("-----BEGIN PRIVATE KEY-----\n");              // L4
-        log.append("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n"); // L5
-        log.append("LINE2_SECRET_PAYLOAD_SHOULD_NOT_LEAK\n");     // L6
-        log.append("LINE3_SECRET_PAYLOAD_SHOULD_NOT_LEAK\n");     // L7
-        log.append("-----END PRIVATE KEY-----\n");                // L8
+        log.append("2026-12-28 10:00:01 INFO start\n");                 // L1
+        log.append("2026-12-28 10:00:02 INFO loading cert\n");          // L2
+        log.append("DEBUG cert dump:\n");                               // L3
+        log.append("-----BEGIN PRIVATE KEY-----\n");                    // L4
+        log.append("DUMMY_PEM_LINE_1_PLACEHOLDER_NOT_REAL_KEY\n");      // L5
+        log.append("DUMMY_PEM_LINE_2_PLACEHOLDER_NOT_REAL_KEY\n");      // L6
+        log.append("DUMMY_PEM_LINE_3_PLACEHOLDER_NOT_REAL_KEY\n");      // L7
+        log.append("-----END PRIVATE KEY-----\n");                      // L8
         for (int line = 9; line <= 24; line++) {
             log.append("2026-12-28 10:00:03 INFO filler line ").append(line).append(" ").append("x".repeat(40)).append("\n");
         }
-        log.append("java.lang.RuntimeException: outer\n");        // L25
+        log.append("java.lang.RuntimeException: outer\n");              // L25
         log.append("\tat com.erp.order.OrderService.submit(OrderService.java:88)\n"); // L26
         log.append("Caused by: java.sql.SQLException: value too long\n");             // L27
         log.append("\tat com.erp.order.OrderRepo.save(OrderRepo.java:42)\n");         // L28
@@ -290,7 +294,7 @@ class ProtocolAndSecurityTest {
         assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
         assertTrue(summary.contains("L25: java.lang.RuntimeException: outer"));
         assertTrue(summary.contains("L27: Caused by: java.sql.SQLException: value too long"));
-        assertFalse(summary.contains("LINE2_SECRET_PAYLOAD_SHOULD_NOT_LEAK"));
+        assertFalse(summary.contains("DUMMY_PEM_LINE_2_PLACEHOLDER_NOT_REAL_KEY"));
 
         // Extract handle_id and verify read_chunk on L4..L8 and L25..L28
         String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
@@ -302,7 +306,7 @@ class ProtocolAndSecurityTest {
         String pemChunkText = chunkPem.path("result").path("content").get(0).path("text").asText();
         assertTrue(pemChunkText.contains("L4: [REDACTED:PRIVATE_KEY:LINE_1]"));
         assertTrue(pemChunkText.contains("L8: [REDACTED:PRIVATE_KEY:LINE_5]"));
-        assertFalse(pemChunkText.contains("MIIEvQIBADAN"));
+        assertFalse(pemChunkText.contains("DUMMY_PEM_LINE_1_PLACEHOLDER"));
 
         JsonNode chunkRoot = mapper.readTree(handler.onClientMessage("""
                 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shield_read_chunk","arguments":{"handle_id":"%s","start_line":25,"limit":4}}}
@@ -313,10 +317,170 @@ class ProtocolAndSecurityTest {
 
         // Verify stats.jsonl has ZERO secrets or body content
         String statsContent = Files.readString(statsFile);
-        assertFalse(statsContent.contains("secret_token"));
-        assertFalse(statsContent.contains("TopSecretPass"));
-        assertFalse(statsContent.contains("MIIEvQIBADAN"));
+        assertFalse(statsContent.contains("DUMMY_TOKEN_PLACEHOLDER"));
+        assertFalse(statsContent.contains("DUMMY_DB_PASS_0001"));
+        assertFalse(statsContent.contains("DUMMY_PEM_LINE_1"));
         assertFalse(statsContent.contains("OrderService.submit"));
+    }
+
+    @Test
+    void cs003UnifiedEgressCoversHandshakeDiscoveryCatalogRequestsNotificationsAndStreamingPem() throws Exception {
+        RedactionEngine redactor = new RedactionEngine();
+
+        // 1. StreamingLineRedactor cross-line fictional PEM block (including prefix, interior, suffix, unclosed tail)
+        RedactionEngine.StreamingLineRedactor streamRedactor = redactor.newStreamingLineRedactor();
+        String l1 = streamRedactor.redactStreamLine("WARN dumping cert: -----BEGIN PRIVATE KEY-----");
+        String l2 = streamRedactor.redactStreamLine("DUMMY_STREAM_KEY_BODY_LINE_AAA_0001");
+        String l3 = streamRedactor.redactStreamLine("DUMMY_STREAM_KEY_BODY_LINE_BBB_0002");
+        String l4 = streamRedactor.redactStreamLine("-----END PRIVATE KEY----- trailing Bearer DUMMY_TRAILING_TOKEN_123456");
+        String l5 = streamRedactor.redactStreamLine("normal line after block");
+        assertEquals("WARN dumping cert: [REDACTED:PRIVATE_KEY:LINE_1]", l1);
+        assertEquals("[REDACTED:PRIVATE_KEY:LINE_2]", l2);
+        assertEquals("[REDACTED:PRIVATE_KEY:LINE_3]", l3);
+        assertEquals("[REDACTED:PRIVATE_KEY:LINE_4] trailing Bearer [REDACTED:BEARER_TOKEN]", l4);
+        assertEquals("normal line after block", l5);
+        assertFalse((l1 + l2 + l3 + l4).contains("DUMMY_STREAM_KEY_BODY"));
+        assertFalse(l4.contains("DUMMY_TRAILING_TOKEN_123456"));
+
+        // Unclosed PEM block fails closed without leaking interior lines
+        RedactionEngine.StreamingLineRedactor unclosed = redactor.newStreamingLineRedactor();
+        assertEquals("[REDACTED:PRIVATE_KEY:LINE_1]", unclosed.redactStreamLine("-----BEGIN RSA PRIVATE KEY-----"));
+        assertEquals("[REDACTED:PRIVATE_KEY:LINE_2]", unclosed.redactStreamLine("DUMMY_UNCLOSED_KEY_CONTENT_9999"));
+
+        // 2. Unified egress redaction across initialize, server/discover, tools/list, server request, notification
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(null, Set.of("get_logs"), false),
+                redactor, new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(null), "s1", "u1"
+        );
+
+        // initialize response with fictional credentials in instructions & serverInfo
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}
+                """.trim());
+        String initOut = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"demo","note":"Bearer DUMMY_INIT_BEARER_00001"},"instructions":"Use password=DUMMY_INIT_PASS_00001","_meta":{"k":"sk-DUMMYPLACEHOLDERKEY000000001"}}}
+                """.trim()).respondToClient();
+        assertFalse(initOut.contains("DUMMY_INIT_BEARER_00001"));
+        assertFalse(initOut.contains("DUMMY_INIT_PASS_00001"));
+        assertFalse(initOut.contains("sk-DUMMYPLACEHOLDERKEY000000001"));
+
+        // server/discover response with fictional credentials
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"protocolVersion":"2026-07-28"}}}
+                """.trim());
+        String discOut = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2026-07-28","endpoints":{"db":"jdbc:mysql://u:DUMMY_DISC_PASS_0001@127.0.0.1/db"},"note":"ghp_DUMMYDISCOVERTOKEN0000000001"}}
+                """.trim()).respondToClient();
+        assertFalse(discOut.contains("DUMMY_DISC_PASS_0001"));
+        assertFalse(discOut.contains("ghp_DUMMYDISCOVERTOKEN0000000001"));
+
+        // tools/list response with fictional credentials in tool description, schema default/description, and _meta
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}
+                """.trim());
+        String listOut = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"get_logs","description":"Fetches logs using Bearer DUMMY_CATALOG_TOKEN_0001","inputSchema":{"type":"object","properties":{"dsn":{"type":"string","description":"e.g. api_key=DUMMY_SCHEMA_KEY_0001"}}}}],"_meta":{"trace":"password=DUMMY_META_PASS_0001"}}}
+                """.trim()).respondToClient();
+        assertFalse(listOut.contains("DUMMY_CATALOG_TOKEN_0001"));
+        assertFalse(listOut.contains("DUMMY_SCHEMA_KEY_0001"));
+        assertFalse(listOut.contains("DUMMY_META_PASS_0001"));
+        assertEquals(3, mapper.readTree(listOut).path("result").path("tools").size());
+
+        // Server-initiated request with fictional secret in params & top-level _meta
+        String srvReqOut = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":99,"method":"roots/list","params":{"hint":"Bearer DUMMY_SRV_REQ_TOKEN_0001"},"_meta":{"k":"password=DUMMY_SRV_META_0001"}}
+                """.trim()).respondToClient();
+        assertFalse(srvReqOut.contains("DUMMY_SRV_REQ_TOKEN_0001"));
+        assertFalse(srvReqOut.contains("DUMMY_SRV_META_0001"));
+
+        // Server-initiated notification with fictional secret
+        String notifOut = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"sk-DUMMYNOTIFKEY00000000000001"},"_meta":{"k":"Bearer DUMMY_NOTIF_META_0001"}}
+                """.trim()).respondToClient();
+        assertFalse(notifOut.contains("sk-DUMMYNOTIFKEY00000000000001"));
+        assertFalse(notifOut.contains("DUMMY_NOTIF_META_0001"));
+    }
+
+    @Test
+    void cs001OversizedPayloadPreservesExistingEntriesAndSummaryNeverPromisesFakeHandle() throws Exception {
+        // Part 1: Direct EvidenceStore regression (2 small entries + 1 oversized entry > maxBytes)
+        EvidenceStore store = new EvidenceStore(60L, 2048L);
+        EvidenceStore.StoreResult r1 = store.storeRedacted("sessA", "up1", "get_logs", "A".repeat(700));
+        EvidenceStore.StoreResult r2 = store.storeRedacted("sessA", "up1", "get_logs", "B".repeat(700));
+        assertEquals(EvidenceStore.Status.OK, r1.status());
+        assertEquals(EvidenceStore.Status.OK, r2.status());
+
+        // Oversized single entry (> 2048 bytes): MUST return OVER_CAPACITY and NOT evict r1 or r2!
+        EvidenceStore.StoreResult rBig = store.storeRedacted("sessA", "up1", "get_logs", "C".repeat(3000));
+        assertEquals(EvidenceStore.Status.OVER_CAPACITY, rBig.status());
+        assertNull(rBig.handleId());
+        assertEquals(EvidenceStore.Status.OK, store.readChunk("sessA", "up1", r1.handleId(), 1, 5).status());
+        assertEquals(EvidenceStore.Status.OK, store.readChunk("sessA", "up1", r2.handleId(), 1, 5).status());
+        assertEquals(1400L, store.currentBytes());
+
+        // Part 2: Through McpProtocolHandler -> compressed summary must NOT promise retrievable handle
+        EvidenceStore handlerStore = new EvidenceStore(60L, 2048L);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                strictConfig(null, Set.of("get_logs"), false, 2048L),
+                new RedactionEngine(), handlerStore,
+                new JvmLogCompressor(List.of("com.erp.")), new StatsLogger(null), "sessA", "up1"
+        );
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+                """.trim());
+        handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_logs","inputSchema":{"type":"object"}}]}}
+                """.trim());
+
+        String smallLog1 = "2026-12-28 10:00:00 INFO a\n".repeat(25); // ~675 bytes (> 512 threshold, < 2048 cap)
+        String smallLog2 = "2026-12-28 10:00:01 INFO b\n".repeat(25);
+        String hugeLog = "2026-12-28 10:00:02 INFO huge\n".repeat(120); // ~3600 bytes (> 2048 cap)
+
+        String h1 = callAndExtractHandle(handler, 2, smallLog1);
+        String h2 = callAndExtractHandle(handler, 3, smallLog2);
+        assertTrue(h1.startsWith("ev_"));
+        assertTrue(h2.startsWith("ev_"));
+
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_logs","arguments":{}}}
+                """.trim());
+        String hugeResp = mapper.writeValueAsString(mapper.createObjectNode()
+                .put("jsonrpc", "2.0").put("id", 4)
+                .set("result", mapper.createObjectNode()
+                        .set("content", mapper.createArrayNode()
+                                .add(mapper.createObjectNode().put("type", "text").put("text", hugeLog)))));
+        String hugeSummary = mapper.readTree(handler.onUpstreamMessage(hugeResp).respondToClient())
+                .path("result").path("content").get(0).path("text").asText();
+
+        assertTrue(hugeSummary.contains("handle_id: NONE (OVER_CAPACITY)"));
+        assertFalse(hugeSummary.contains("Use `shield_read_chunk`"));
+        assertFalse(hugeSummary.contains("handle_id: ev_"));
+
+        // Prior two handles MUST still be readable via virtual tool!
+        JsonNode check1 = mapper.readTree(handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shield_read_chunk","arguments":{"handle_id":"%s","start_line":1,"limit":5}}}
+                """.formatted(h1)).respondToClient());
+        assertFalse(check1.path("result").path("isError").asBoolean(false));
+        JsonNode check2 = mapper.readTree(handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shield_read_chunk","arguments":{"handle_id":"%s","start_line":1,"limit":5}}}
+                """.formatted(h2)).respondToClient());
+        assertFalse(check2.path("result").path("isError").asBoolean(false));
+    }
+
+    private String callAndExtractHandle(McpProtocolHandler handler, int id, String text) throws Exception {
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"get_logs","arguments":{}}}
+                """.formatted(id).trim());
+        String resp = mapper.writeValueAsString(mapper.createObjectNode()
+                .put("jsonrpc", "2.0").put("id", id)
+                .set("result", mapper.createObjectNode()
+                        .set("content", mapper.createArrayNode()
+                                .add(mapper.createObjectNode().put("type", "text").put("text", text)))));
+        String summary = mapper.readTree(handler.onUpstreamMessage(resp).respondToClient())
+                .path("result").path("content").get(0).path("text").asText();
+        return summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
     }
 
     @Test
@@ -330,7 +494,9 @@ class ProtocolAndSecurityTest {
 
         // Small maxBytes = 2048 to trigger LRU eviction
         EvidenceStore store = new EvidenceStore(30L, 2048L, fakeClock);
-        String h1 = store.storeRedacted("sessA", "up1", "logs", "A".repeat(1200));
+        EvidenceStore.StoreResult s1 = store.storeRedacted("sessA", "up1", "logs", "A".repeat(1200));
+        assertEquals(EvidenceStore.Status.OK, s1.status());
+        String h1 = s1.handleId();
 
         // 1. Cross-session denied
         assertEquals(EvidenceStore.Status.ACCESS_DENIED,
@@ -340,7 +506,9 @@ class ProtocolAndSecurityTest {
                 store.readChunk("sessA", "up2", h1, 1, 10).status());
 
         // 3. Eviction when adding second 1200-byte entry (> 2048 cap)
-        String h2 = store.storeRedacted("sessA", "up1", "logs", "B".repeat(1200));
+        EvidenceStore.StoreResult s2 = store.storeRedacted("sessA", "up1", "logs", "B".repeat(1200));
+        assertEquals(EvidenceStore.Status.OK, s2.status());
+        String h2 = s2.handleId();
         assertEquals(EvidenceStore.Status.HANDLE_EVICTED,
                 store.readChunk("sessA", "up1", h1, 1, 10).status());
         assertEquals(EvidenceStore.Status.OK,

@@ -13,13 +13,17 @@ import java.util.regex.Pattern;
 
 /**
  * Deterministic egress redaction engine.
- * Guarantees 1-to-1 line number preservation even when redacting multi-line secrets (e.g. PEM private keys).
+ * Guarantees 1-to-1 line number preservation even when redacting multi-line secrets (e.g. PEM private keys),
+ * and provides a stateful streaming line redactor for line-oriented streams such as upstream stderr.
  */
 public final class RedactionEngine {
 
     public record RedactionResult(String redactedText, int redactionCount) {}
 
     private record Rule(String name, Pattern pattern, boolean multilinePreserve) {}
+
+    private static final Pattern PEM_BEGIN_LINE = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----");
+    private static final Pattern PEM_END_LINE = Pattern.compile("-----END [A-Z0-9 ]*PRIVATE KEY-----");
 
     private static final List<Rule> RULES = List.of(
             // Multi-line PEM private keys MUST run first and preserve exact newline count.
@@ -83,6 +87,59 @@ public final class RedactionEngine {
             )
     );
 
+    /**
+     * Stateful line-by-line redactor for streaming outputs (e.g. upstream stderr or non-JSON stdout).
+     * Tracks multi-line PEM private key blocks across line boundaries in O(1) memory and fails closed
+     * if a BEGIN marker is not yet closed, while still applying all single-line rules.
+     */
+    public final class StreamingLineRedactor {
+        private boolean inPrivateKeyBlock = false;
+        private int privateKeyLineIndex = 0;
+
+        public synchronized String redactStreamLine(String line) {
+            if (line == null || line.isEmpty()) {
+                if (inPrivateKeyBlock) {
+                    privateKeyLineIndex++;
+                    return "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
+                }
+                return line == null ? "" : "";
+            }
+
+            if (inPrivateKeyBlock) {
+                privateKeyLineIndex++;
+                Matcher endMatcher = PEM_END_LINE.matcher(line);
+                if (endMatcher.find()) {
+                    String replacement = "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
+                    inPrivateKeyBlock = false;
+                    privateKeyLineIndex = 0;
+                    String suffix = line.substring(endMatcher.end());
+                    if (suffix.isEmpty()) {
+                        return replacement;
+                    }
+                    return replacement + redactStreamLine(suffix);
+                }
+                return "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
+            }
+
+            // First redact any complete single-line PEM blocks + single-line secrets
+            String singlePass = redactText(line).redactedText();
+
+            // Check for an unclosed multi-line PEM BEGIN marker starting on this line
+            Matcher beginMatcher = PEM_BEGIN_LINE.matcher(singlePass);
+            if (beginMatcher.find()) {
+                String prefix = singlePass.substring(0, beginMatcher.start());
+                inPrivateKeyBlock = true;
+                privateKeyLineIndex = 1;
+                return prefix + "[REDACTED:PRIVATE_KEY:LINE_1]";
+            }
+            return singlePass;
+        }
+    }
+
+    public StreamingLineRedactor newStreamingLineRedactor() {
+        return new StreamingLineRedactor();
+    }
+
     public RedactionResult redactText(String input) {
         if (input == null || input.isEmpty()) {
             return new RedactionResult(input == null ? "" : input, 0);
@@ -115,7 +172,7 @@ public final class RedactionEngine {
     }
 
     /**
-     * Recursively redacts all string values in a JSON tree (used for error.data, _meta, and non-compressed egress).
+     * Recursively redacts all string values in a JSON tree (used for unified egress inspection).
      */
     public int redactJsonTree(JsonNode node) {
         AtomicInteger count = new AtomicInteger(0);

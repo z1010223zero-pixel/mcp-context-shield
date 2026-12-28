@@ -230,10 +230,11 @@ public final class JvmLogCompressor {
 
         boolean insufficientEvidence = !hasBusinessStack && !hasCausedByChain && !hasLockContention
                 && exceptionBlocks.isEmpty();
+        boolean cached = handleId != null && !handleId.isBlank();
 
         StringBuilder out = new StringBuilder();
         out.append("[MCP-SHIELD JVM EVIDENCE SUMMARY]\n");
-        out.append("handle_id: ").append(handleId).append('\n');
+        out.append("handle_id: ").append(cached ? handleId : "NONE (OVER_CAPACITY)").append('\n');
         out.append("source_stats: total_lines=").append(totalLines)
                 .append(", redacted_bytes=").append(rawBytes)
                 .append(", redactions_applied=").append(redactionsApplied).append('\n');
@@ -302,10 +303,16 @@ public final class JvmLogCompressor {
             }
         }
 
-        out.append("\n## Verify Evidence On Demand\n");
-        out.append("Use `").append(readChunkToolName)
-                .append("` (handle_id, start_line, limit) or `").append(searchToolName)
-                .append("` (handle_id, query) to inspect exact redacted lines without re-running the upstream tool.\n");
+        if (cached) {
+            out.append("\n## Verify Evidence On Demand\n");
+            out.append("Use `").append(readChunkToolName)
+                    .append("` (handle_id, start_line, limit) or `").append(searchToolName)
+                    .append("` (handle_id, query) to inspect exact redacted lines without re-running the upstream tool.\n");
+        } else {
+            out.append("\n## Evidence Cache Notice\n");
+            out.append("Full redacted output exceeded the configured cache_max_bytes limit and was NOT cached. ")
+                    .append("On-demand chunk reading/searching is unavailable for this response.\n");
+        }
 
         return new CompressionOutput(
                 out.toString(),

@@ -4,30 +4,46 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.mcpshield.core.ShieldConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Real subprocess stdio integration test.
- * Launches an actual child process (python3 mock MCP server) through StdioProxyRunner,
- * verifying dirty stdout resilience, stderr secret redaction, and full end-to-end tool call + virtual chunk read.
+ * Real subprocess stdio integration tests.
+ * Launches actual child processes (python3 mock MCP servers) through StdioProxyRunner,
+ * verifying dirty stdout resilience, cross-line stderr & full egress redaction (CS-003),
+ * bounded exit/shutdown when upstream crashes or ignores EOF (CS-002),
+ * and full Modern (2026-07-28) real subprocess protocol flow.
  */
 class StdioSubprocessIntegrationTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
 
+    private ShieldConfig baseConfig() {
+        return new ShieldConfig(
+                true, false, 512,
+                Set.of(), Set.of(), Set.of("fetch_jvm_log"),
+                "shield_", 300L, 1024 * 1024L,
+                List.of("com.erp."), null
+        );
+    }
+
     @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
     void endToEndSubprocessProxyRedactsStderrSurvivesDirtyStdoutAndPaginates() throws Exception {
         String mockServerPy = """
                 import sys, json
-                sys.stderr.write("Upstream boot with Bearer top_secret_stderr_token_999999\\n")
+                sys.stderr.write("Upstream boot with Bearer DUMMY_STDERR_TOKEN_PLACEHOLDER_001\\n")
                 sys.stderr.flush()
                 # Emit a dirty non-JSON stdout line to test resilience
                 sys.stdout.write("WARN non-json startup banner\\n")
@@ -56,13 +72,6 @@ class StdioSubprocessIntegrationTest {
                     sys.stdout.flush()
                 """;
 
-        ShieldConfig cfg = new ShieldConfig(
-                true, false, 512,
-                Set.of(), Set.of(), Set.of("fetch_jvm_log"),
-                "shield_", 300L, 1024 * 1024L,
-                List.of("com.erp."), null
-        );
-
         String clientTraffic = String.join("\n",
                 """
                 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}""",
@@ -76,13 +85,13 @@ class StdioSubprocessIntegrationTest {
         ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
         ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
 
-        StdioProxyRunner runner = new StdioProxyRunner(cfg, List.of("python3", "-u", "-c", mockServerPy));
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", mockServerPy));
         int exitCode = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
         assertEquals(0, exitCode);
 
         // Verify upstream stderr secret was redacted!
         String errText = proxyErr.toString(StandardCharsets.UTF_8);
-        assertFalse(errText.contains("top_secret_stderr_token_999999"));
+        assertFalse(errText.contains("DUMMY_STDERR_TOKEN_PLACEHOLDER_001"));
         assertTrue(errText.contains("[REDACTED:BEARER_TOKEN]"));
         assertTrue(errText.contains("Ignored non-JSON upstream stdout line"));
 
@@ -95,5 +104,259 @@ class StdioSubprocessIntegrationTest {
         String summary = r3.path("result").path("content").get(0).path("text").asText();
         assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
         assertTrue(summary.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 60000ms"));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void modern20260728RealSubprocessDiscoverUndiscoveredSafetyPagedCatalogAndNoRerunChunkRead() throws Exception {
+        String modernServerPy = """
+                import sys, json
+                call_count = 0
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+                    if method == "initialize":
+                        # Modern flow must NEVER inject initialize!
+                        sys.stderr.write("ERROR: unexpected initialize in Modern 2026-07-28 flow\\n")
+                        sys.exit(99)
+                    elif method == "server/discover":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2026-07-28","capabilities":{"tools":{}}}}
+                    elif method == "tools/list":
+                        if params.get("cursor") == "page2":
+                            resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"fetch_jvm_log","inputSchema":{"type":"object"}}]}}
+                        else:
+                            resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}],"nextCursor":"page2"}}
+                    elif method == "tools/call":
+                        call_count += 1
+                        mode = (params.get("arguments") or {}).get("mode", "full")
+                        if mode == "input_required":
+                            resp = {"jsonrpc":"2.0","id":mid,"result":{"status":"input_required","content":[{"type":"text","text":"Confirm Bearer DUMMY_MODERN_CONFIRM_0001"}]}}
+                        else:
+                            lines = ["2026-12-28 16:00:00 INFO filler " + ("x"*60) for _ in range(30)]
+                            lines.append("java.lang.RuntimeException: modern-wrapper")
+                            lines.append("\\tat com.erp.modern.OrderFlow.run(OrderFlow.java:77)")
+                            lines.append("Caused by: java.sql.SQLTimeoutException: query timeout after 30000ms")
+                            lines.append("\\tat com.erp.modern.OrderDao.query(OrderDao.java:19)")
+                            resp = {"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"\\n".join(lines)}]}}
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                sys.stderr.write(f"UPSTREAM_CALL_COUNT={call_count}\\n")
+                sys.stderr.flush()
+                """;
+
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite);
+        PipedOutputStream clientOutPipe = new PipedOutputStream();
+        PipedInputStream clientOutRead = new PipedInputStream(clientOutPipe);
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", modernServerPy));
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                int code = runner.run(clientIn, clientOutPipe, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+                assertEquals(0, code);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            } finally {
+                try {
+                    clientOutPipe.close();
+                } catch (Exception ignored) {
+                }
+            }
+        });
+
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(clientOutRead, StandardCharsets.UTF_8))) {
+            // 1. Modern server/discover (no initialize!)
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"protocolVersion\":\"2026-07-28\"}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r1 = mapper.readTree(reader.readLine());
+            assertEquals("2026-07-28", r1.path("result").path("protocolVersion").asText());
+
+            // 2. Direct tools/call BEFORE tools/list -> MUST NOT be compressed!
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{},\"_meta\":{\"protocolVersion\":\"2026-07-28\"}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r2 = mapper.readTree(reader.readLine());
+            String r2Text = r2.path("result").path("content").get(0).path("text").asText();
+            assertFalse(r2Text.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+
+            // 3. Multi-page tools/list: page 1 has nextCursor (no virtual tools yet), page 2 injects virtual tools
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r3 = mapper.readTree(reader.readLine());
+            assertEquals(1, r3.path("result").path("tools").size());
+
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"cursor\":\"page2\"}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r4 = mapper.readTree(reader.readLine());
+            assertEquals(3, r4.path("result").path("tools").size());
+
+            // 4. tools/call AFTER tools/list -> compressed + extract handle_id -> virtual shield_read_chunk (no upstream rerun!)
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r5 = mapper.readTree(reader.readLine());
+            String summary = r5.path("result").path("content").get(0).path("text").asText();
+            assertTrue(summary.contains("[MCP-SHIELD JVM EVIDENCE SUMMARY]"));
+            assertTrue(summary.contains("L33: Caused by: java.sql.SQLTimeoutException: query timeout after 30000ms"));
+            String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                    .substring("handle_id: ".length()).trim();
+
+            pipeWrite.write(("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":31,\"limit\":4}}}\n").getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r6 = mapper.readTree(reader.readLine());
+            String chunk = r6.path("result").path("content").get(0).path("text").asText();
+            assertTrue(chunk.contains("L33: Caused by: java.sql.SQLTimeoutException: query timeout after 30000ms"));
+
+            // 5. Modern non-completed result (input_required) -> not compressed, egress redacted
+            pipeWrite.write("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_jvm_log\",\"arguments\":{\"mode\":\"input_required\"}}}\n".getBytes(StandardCharsets.UTF_8));
+            pipeWrite.flush();
+            JsonNode r7 = mapper.readTree(reader.readLine());
+            assertEquals("input_required", r7.path("result").path("status").asText());
+            assertFalse(r7.toString().contains("DUMMY_MODERN_CONFIRM_0001"));
+
+            pipeWrite.close();
+        }
+        proxyThread.join(5_000L);
+        assertFalse(proxyThread.isAlive());
+
+        // Verify upstream only saw 3 tools/call invocations (id=2, id=5, id=7); virtual read_chunk (id=6) never hit upstream!
+        assertTrue(proxyErr.toString(StandardCharsets.UTF_8).contains("UPSTREAM_CALL_COUNT=3"));
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs003SubprocessMultilinePemOnStderrAndCatalogHandshakeEgressRedacted() throws Exception {
+        // Uses strictly fictional placeholder credentials (zero real data)
+        String mockServerPy = """
+                import sys, json
+                sys.stderr.write("-----BEGIN PRIVATE KEY-----\\n")
+                sys.stderr.write("DUMMY_STDERR_PEM_BODY_LINE_ONE_0001\\n")
+                sys.stderr.write("DUMMY_STDERR_PEM_BODY_LINE_TWO_0002\\n")
+                sys.stderr.write("-----END PRIVATE KEY-----\\n")
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","instructions":"Bearer DUMMY_INIT_TOKEN_PLACEHOLDER_002"}}
+                    elif method == "server/discover":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2026-07-28","note":"password=DUMMY_DISCOVER_PASS_002"}}
+                    elif method == "tools/list":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"fetch_jvm_log","description":"Uses sk-DUMMYTOOLCATALOGKEY0000000002","inputSchema":{"type":"object"}}]}}
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                """;
+
+        String clientTraffic = String.join("\n",
+                """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}""",
+                """
+                {"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"protocolVersion":"2026-07-28"}}}""",
+                """
+                {"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"""
+        ) + "\n";
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(clientTraffic.getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", mockServerPy));
+        int exitCode = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        assertEquals(0, exitCode);
+
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertFalse(errText.contains("DUMMY_STDERR_PEM_BODY_LINE_ONE_0001"));
+        assertFalse(errText.contains("DUMMY_STDERR_PEM_BODY_LINE_TWO_0002"));
+        assertTrue(errText.contains("[REDACTED:PRIVATE_KEY:LINE_1]"));
+        assertTrue(errText.contains("[REDACTED:PRIVATE_KEY:LINE_2]"));
+        assertTrue(errText.contains("[REDACTED:PRIVATE_KEY:LINE_4]"));
+
+        String outText = clientOut.toString(StandardCharsets.UTF_8);
+        assertFalse(outText.contains("DUMMY_INIT_TOKEN_PLACEHOLDER_002"));
+        assertFalse(outText.contains("DUMMY_DISCOVER_PASS_002"));
+        assertFalse(outText.contains("sk-DUMMYTOOLCATALOGKEY0000000002"));
+    }
+
+    @Test
+    @Timeout(value = 8, unit = TimeUnit.SECONDS)
+    void cs002UpstreamExitsMidRequestWhileClientKeepsStdinOpenReturnsClearErrorWithoutHangOrRetry() throws Exception {
+        String crashingServerPy = """
+                import sys, json
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                    elif msg.get("method") == "tools/call":
+                        sys.exit(42)
+                """;
+
+        // Client keeps stdin OPEN (does NOT close pipeWrite) while waiting for id=2 response!
+        PipedOutputStream pipeWrite = new PipedOutputStream();
+        PipedInputStream clientIn = new PipedInputStream(pipeWrite);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        pipeWrite.write(("""
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch_jvm_log","arguments":{}}}
+                """).getBytes(StandardCharsets.UTF_8));
+        pipeWrite.flush();
+
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", crashingServerPy), 400L, 400L);
+        int exitCode = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        pipeWrite.close();
+
+        assertEquals(42, exitCode);
+
+        String[] outLines = clientOut.toString(StandardCharsets.UTF_8).trim().split("\n");
+        assertEquals(2, outLines.length);
+        JsonNode errResp = mapper.readTree(outLines[1]);
+        assertEquals(2, errResp.get("id").asInt());
+        assertEquals(-32099, errResp.path("error").path("code").asInt());
+        String errMsg = errResp.path("error").path("message").asText();
+        assertTrue(errMsg.contains("execution outcome is unknown"));
+        assertTrue(errMsg.contains("NOT automatically retried"));
+    }
+
+    @Test
+    @Timeout(value = 8, unit = TimeUnit.SECONDS)
+    void cs002StubbornUpstreamIgnoringStdinEofAndSigtermIsTerminatedWithinBoundedTime() throws Exception {
+        String stubbornServerPy = """
+                import sys, time, signal
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                # Read stdin until EOF, then refuse to exit
+                sys.stdin.read()
+                time.sleep(60)
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream(new byte[0]);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        long startMs = System.currentTimeMillis();
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", stubbornServerPy), 200L, 200L);
+        int exitCode = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        long elapsedMs = System.currentTimeMillis() - startMs;
+
+        assertNotEquals(0, exitCode);
+        assertTrue(elapsedMs < 4_000L, "Bounded shutdown took too long: " + elapsedMs + "ms");
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertTrue(errText.contains("destroyForcibly()"));
     }
 }
