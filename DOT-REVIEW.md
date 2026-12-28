@@ -131,3 +131,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - CS001/002/004/005/007 原范围维持 VERIFIED，#2/3 closed；#1/4 已补验收评论并保留 OPEN。真实外部客户端、固定公平竞品/同预算与实际 Agent 诊断仍未验；不作发布或全安全结论。
 
 本轮仅更新独立审计文档与既有 Issue。
+
+
+## 审核记录 011 · 2026-12-29 05:30（UTC+8）
+
+审核对象：[main@a312c0a](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/a312c0a19ef11cc68fcee61641d0e1798051de77)，完整 SHA `a312c0a19ef11cc68fcee61641d0e1798051de77`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，4文件；基础保护与审计链核实。[精确 CI 52383060302/job162028258664](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52383060302/job/162028258664) checkout 一致，JDK21 30 core+1 SDK+16 subprocess+4 CLI+1 eval=52/52，零失败/跳过，package 成功。未本地重跑或进行生产负载测试。
+
+- **CS-006 · VERIFIED（#4）**：ProtocolAndSecurityTest:1741–1821 以独立期望检查11种切分下的有序中间状态、行号、最终状态、下一行证据；StdioSubprocessIntegrationTest:1259–1305 真实上游子进程验证超长行抑制、有界诊断与安全/普通后续证据恢复。限定原边界通过，非任意输入或 OS I/O 保证。[复验评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4#issuecomment-8164903086) 已读回并关闭 #4。
+- **CS-003 · P1 · PARTIAL/OPEN（#1）**：共享字段范围及同一标量的结构化/编码/嵌套文本表示、摘要和证据读取保真获补证（ProtocolAndSecurityTest:1653–1738）。仍需验证受保护复合字段在不同表示中的一致性，补对象/数组、正常相邻字段、代表性严格出口的合成差分测试；未支持的形状须有保守明确边界。未观察到真实泄露，详细未修复条件不公开。[补充验收](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1#issuecomment-8164902184) 已读回，#1 保留 OPEN。
+- CS001/002/004/005/007维持原限定 VERIFIED，#2/3 closed。真实外部客户端、公平固定竞品/同预算与实际 Agent 诊断仍未验收。
+
+本轮仅维护独立审计文档与既有 Issue。
