@@ -142,3 +142,13 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - CS001/002/004/005/007维持原限定 VERIFIED，#2/3 closed。真实外部客户端、公平固定竞品/同预算与实际 Agent 诊断仍未验收。
 
 本轮仅维护独立审计文档与既有 Issue。
+
+
+## 审核记录 012 · 2026-12-29 06:29（UTC+8）
+
+审核对象：[main@09e8008](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/09e80083dc3f10a6496cebec673222abf017977c)，完整 SHA `09e80083dc3f10a6496cebec673222abf017977c`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，3文件；基础保护与审计链核实。[精确 CI 52395196185/job162069512307](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52395196185/job/162069512307) exact checkout，JDK21 31 core+1 SDK+16 subprocess+4 CLI+1 eval=53/53，零失败/跳过，package 成功。未本地重跑。
+
+- **CS-003 · P1 · PARTIAL/OPEN（#1）**：ProtocolAndSecurityTest:1825–1872 六种复合表示及普通相邻证据，:1874–1909 不完整/深度/异常形状的保守处理，:1911–1958 摘要、证据取回、错误、元数据通过。实际连续诊断子进程的跨记录状态仍需独立验收：整体文本与单记录 helper 不代表实际多记录严格出口。用合成数据验证多行复合表示、一致保护、有界处理和后续普通证据恢复，超限或不支持形状保守明确。无实际泄露证据，不公开具体未修复输入。[补充验收评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1#issuecomment-8166392379) 已精确回读，#1 open。
+- CS001/002/004/005/006/007原范围维持 VERIFIED，#2/3/4 closed。真实外部客户端、固定公平竞品/同预算及实际 Agent 诊断仍未验收。
+
+本轮只维护独立审计文档和既有 Issue。
