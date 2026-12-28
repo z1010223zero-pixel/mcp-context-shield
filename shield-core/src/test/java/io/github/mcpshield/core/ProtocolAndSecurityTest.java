@@ -1965,4 +1965,71 @@ class ProtocolAndSecurityTest {
         }
         assertTrue(stderrOut.contains("CompoundSiblingKeep"));
     }
+
+    @Test
+    void cs003StreamingRedactorMultiLineCompoundStateBoundsAndChunkSplitInvariance() {
+        RedactionEngine engine = new RedactionEngine();
+
+        // 1. Multi-line JSON compound object + nested array + subsequent normal evidence recovery
+        RedactionEngine.StreamingLineRedactor sr = engine.newStreamingLineRedactor();
+        List<String> inputLines = List.of(
+                "{",
+                "  \"credentials\": {",
+                "    \"val\": \"fake_stream_obj_301\",",
+                "    \"nested\": [",
+                "      \"fake_stream_arr_302\"",
+                "    ]",
+                "  },",
+                "  \"cause\": \"Caused by: StreamCompoundRecovered\"",
+                "}"
+        );
+        List<String> outLines = inputLines.stream().map(sr::redactStreamLine).toList();
+        assertEquals(inputLines.size(), outLines.size());
+        assertFalse(sr.isInCompoundBlock());
+        assertNull(sr.getCompoundFailClosedTag());
+        String joined = String.join("\n", outLines);
+        assertFalse(joined.contains("fake_stream_obj_301"));
+        assertFalse(joined.contains("fake_stream_arr_302"));
+        assertTrue(outLines.get(1).contains("[REDACTED:KV_SECRET_COMPOUND:LINE_1]"));
+        assertTrue(outLines.get(6).contains("[REDACTED:KV_SECRET_COMPOUND:LINE_6],"));
+        assertEquals("  \"cause\": \"Caused by: StreamCompoundRecovered\"", outLines.get(7));
+
+        // 2. Oversized line opening a compound block across varied chunk splits (including mid-header splits)
+        String oversizedOpen = "X".repeat(120) + "\"credentials\": {\"a\": \"fake_chunk_303\"";
+        for (int chunkSize : List.of(1, 3, 7, 13, 32, 64, 128)) {
+            RedactionEngine.StreamingLineRedactor csr = engine.newStreamingLineRedactor();
+            var tracker = csr.beginOversizedLineScan();
+            for (int i = 0; i < oversizedOpen.length(); i += chunkSize) {
+                tracker.acceptChunk(oversizedOpen.substring(i, Math.min(oversizedOpen.length(), i + chunkSize)));
+            }
+            tracker.finishLine();
+            assertTrue(csr.isInCompoundBlock(), "Failed to enter compound block for chunkSize=" + chunkSize);
+            assertEquals(1, csr.getCompoundDepth(), "Unexpected depth for chunkSize=" + chunkSize);
+            String nextLine = csr.redactStreamLine("  \"b\": \"fake_chunk_next_304\"");
+            assertFalse(nextLine.contains("fake_chunk_next_304"));
+            assertTrue(nextLine.contains("[REDACTED:KV_SECRET_COMPOUND:LINE_"));
+            String closeLine = csr.redactStreamLine("}, \"status\": \"RecoveredAfterChunk_" + chunkSize + "\"");
+            assertFalse(csr.isInCompoundBlock());
+            assertTrue(closeLine.contains("RecoveredAfterChunk_" + chunkSize));
+        }
+
+        // 3. Unsupported shapes (depth exceeded, char limit exceeded, mismatched delimiter) fail closed explicitly
+        RedactionEngine.StreamingLineRedactor deepSr = engine.newStreamingLineRedactor();
+        String d1 = deepSr.redactStreamLine("\"credentials\": " + "{".repeat(RedactionEngine.MAX_COMPOUND_NESTING_DEPTH + 2));
+        String d2 = deepSr.redactStreamLine("  \"v\": \"fake_deep_stream_305\"");
+        assertTrue(d1.contains("[REDACTED:KV_SECRET_COMPOUND_DEPTH_EXCEEDED:LINE_1]"));
+        assertTrue(d2.contains("[REDACTED:KV_SECRET_COMPOUND_DEPTH_EXCEEDED:LINE_2]"));
+        assertFalse(d2.contains("fake_deep_stream_305"));
+        assertEquals("KV_SECRET_COMPOUND_DEPTH_EXCEEDED", deepSr.getCompoundFailClosedTag());
+
+        RedactionEngine.StreamingLineRedactor mismatchSr = engine.newStreamingLineRedactor();
+        mismatchSr.redactStreamLine("\"credentials\": {");
+        String m2 = mismatchSr.redactStreamLine("  \"v\": \"fake_mismatch_306\"]");
+        String m3 = mismatchSr.redactStreamLine("  \"after\": \"fake_mismatch_307\"");
+        assertTrue(m2.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_2]"));
+        assertTrue(m3.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_3]"));
+        assertFalse(m2.contains("fake_mismatch_306"));
+        assertFalse(m3.contains("fake_mismatch_307"));
+        assertEquals("KV_SECRET_COMPOUND_UNCLOSED", mismatchSr.getCompoundFailClosedTag());
+    }
 }

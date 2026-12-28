@@ -1304,4 +1304,198 @@ class StdioSubprocessIntegrationTest {
         assertTrue(lines.get(4).contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"));
         assertTrue(lines.get(5).contains("Caused by: recovered-after-exit-reenter-exit"), "Line 6 should recover cleanly: " + lines.get(5));
     }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void cs003ContinuousSubprocessStderrAndDirtyStdoutMultiLineCompoundProtectionAndRecovery() throws Exception {
+        // Real continuous diagnostic subprocess emitting multi-record stderr & dirty non-JSON stdout:
+        // 1) boot diagnostic record
+        // 2) pretty-printed multi-line JSON compound object + nested array -> followed by benign sibling recovery
+        // 3) plain KV multi-line compound array/object
+        // 4) escaped-JSON multi-line compound object
+        // 5) oversized stderr line (>256 chars) INSIDE an open multi-line compound block -> next line still redacted -> clean close -> normal recovery
+        // 6) benign empty compound negative control
+        // 7) dirty non-JSON stdout multi-line compound -> clean close -> normal non-JSON stdout recovery
+        String serverPy = """
+                import sys, json
+                sys.stderr.write("INFO boot_record_before_compound\\n")
+                sys.stderr.write("{\\n")
+                sys.stderr.write('  "credentials": {\\n')
+                sys.stderr.write('    "user": "svc",\\n')
+                sys.stderr.write('    "val": "FAKE_SUBPROC_MULTI_OBJ_401",\\n')
+                sys.stderr.write('    "pin": 778899,\\n')
+                sys.stderr.write('    "nested": [\\n')
+                sys.stderr.write('      "FAKE_SUBPROC_MULTI_ARR_402"\\n')
+                sys.stderr.write('    ]\\n')
+                sys.stderr.write('  },\\n')
+                sys.stderr.write('  "cause": "Caused by: SubprocMultiJsonRecovered_A"\\n')
+                sys.stderr.write("}\\n")
+                sys.stderr.write("secret=[\\n")
+                sys.stderr.write('  "FAKE_SUBPROC_PLAIN_KV_403",\\n')
+                sys.stderr.write('  {"inner": "FAKE_SUBPROC_PLAIN_KV_404"}\\n')
+                sys.stderr.write("]\\n")
+                sys.stderr.write('\\\\"authorization\\\\": {\\n')
+                sys.stderr.write('  \\\\"token\\\\": \\\\"FAKE_SUBPROC_ESCAPED_405\\\\"\\n')
+                sys.stderr.write("}\\n")
+                sys.stderr.write('"credentials": {\\n')
+                sys.stderr.write('  "huge": "FAKE_SUBPROC_OVERSIZED_406_' + ('Z' * 360) + '",\\n')
+                sys.stderr.write('  "after_oversized": "FAKE_SUBPROC_AFTER_OVER_407"\\n')
+                sys.stderr.write("}\\n")
+                sys.stderr.write("INFO normal_recovered_after_oversized_compound\\n")
+                sys.stderr.write('{"credentials": {}, "secret": [], "status": "EmptyBenignKeep_B"}\\n')
+                sys.stderr.flush()
+
+                # Dirty non-JSON stdout multi-line compound followed by normal diagnostic line
+                sys.stdout.write('"credentials": {\\n')
+                sys.stdout.write('  "stdout_secret": "FAKE_SUBPROC_STDOUT_408"\\n')
+                sys.stdout.write('}\\n')
+                sys.stdout.write('INFO non_json_stdout_recovered_C\\n')
+                sys.stdout.flush()
+
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}
+                    elif method == "tools/list":
+                        resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"fetch_jvm_log","inputSchema":{"type":"object"}}]}}
+                    else:
+                        continue
+                    sys.stdout.write(json.dumps(resp) + "\\n")
+                    sys.stdout.flush()
+                """;
+
+        ByteArrayInputStream clientIn = new ByteArrayInputStream((
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n"
+                + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+        ).getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(), List.of("python3", "-u", "-c", serverPy), 400L, 400L, 4096, 256
+        );
+        int code = runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        String outText = clientOut.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "proxyErr=" + errText);
+
+        // Zero synthetic secret fragments may leak on either proxyErr or clientOut
+        List<String> forbidden = List.of(
+                "FAKE_SUBPROC_MULTI_OBJ_401", "778899", "FAKE_SUBPROC_MULTI_ARR_402",
+                "FAKE_SUBPROC_PLAIN_KV_403", "FAKE_SUBPROC_PLAIN_KV_404", "FAKE_SUBPROC_ESCAPED_405",
+                "FAKE_SUBPROC_OVERSIZED_406", "FAKE_SUBPROC_AFTER_OVER_407", "FAKE_SUBPROC_STDOUT_408"
+        );
+        for (String secret : forbidden) {
+            assertFalse(errText.contains(secret), "Secret leaked in proxyErr (" + secret + "):\n" + errText);
+            assertFalse(outText.contains(secret), "Secret leaked in clientOut (" + secret + "):\n" + outText);
+        }
+
+        // All subsequent benign diagnostic records and empty compound negative control must recover cleanly
+        assertTrue(errText.contains("INFO boot_record_before_compound"), errText);
+        assertTrue(errText.contains("Caused by: SubprocMultiJsonRecovered_A"), errText);
+        assertTrue(errText.contains("[REDACTED:OVERSIZED_STDERR_LINE_OMITTED]"), errText);
+        assertTrue(errText.contains("INFO normal_recovered_after_oversized_compound"), errText);
+        assertTrue(errText.contains("{\"credentials\": {}, \"secret\": [], \"status\": \"EmptyBenignKeep_B\"}"), errText);
+        assertTrue(errText.contains("INFO non_json_stdout_recovered_C"), errText);
+        assertTrue(outText.contains("fetch_jvm_log"), "Normal MCP JSON-RPC responses must still succeed: " + outText);
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void cs003ContinuousSubprocessStderrCompoundOverLimitAndUnsupportedShapesFailClosed() throws Exception {
+        // 1. Nesting depth > MAX_COMPOUND_NESTING_DEPTH across continuous stderr lines -> explicit DEPTH_EXCEEDED fail-closed
+        String deepPy = """
+                import sys, json
+                sys.stderr.write('"credentials": {\\n')
+                sys.stderr.write(('{' * 35) + '\\n')
+                sys.stderr.write('  "deep": "FAKE_DEEP_SUBPROC_501"\\n')
+                sys.stderr.write(('}' * 36) + '\\n')
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        // 2. Char budget > MAX_COMPOUND_VALUE_CHARS (65536) across multi-line stderr -> explicit LIMIT_EXCEEDED fail-closed in O(1) memory
+        String limitPy = """
+                import sys, json
+                sys.stderr.write('"credentials": {\\n')
+                for i in range(400):
+                    sys.stderr.write(f'  "k{i}": "' + ('x' * 170) + '",\\n')
+                sys.stderr.write('  "over": "FAKE_LIMIT_SUBPROC_502"\\n')
+                sys.stderr.write('}\\n')
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        // 3. Mismatched delimiter inside multi-line compound -> explicit UNCLOSED fail-closed, never leaking subsequent lines
+        String mismatchPy = """
+                import sys, json
+                sys.stderr.write('"credentials": {\\n')
+                sys.stderr.write('  "k": "FAKE_MISMATCH_SUBPROC_503"\\n')
+                sys.stderr.write(']\\n')
+                sys.stderr.write('  "after": "FAKE_MISMATCH_AFTER_504"\\n')
+                sys.stderr.write('}\\n')
+                sys.stderr.flush()
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{}}}) + "\\n")
+                        sys.stdout.flush()
+                """;
+
+        byte[] initReq = ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n")
+                .getBytes(StandardCharsets.UTF_8);
+
+        // Run Case 1: Depth exceeded
+        ByteArrayOutputStream deepOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream deepErr = new ByteArrayOutputStream();
+        int deepCode = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", deepPy), 400L, 400L, 4096, 512)
+                .run(new ByteArrayInputStream(initReq), deepOut, new PrintStream(deepErr, true, StandardCharsets.UTF_8));
+        String deepErrText = deepErr.toString(StandardCharsets.UTF_8);
+        assertEquals(0, deepCode, deepErrText);
+        assertFalse(deepErrText.contains("FAKE_DEEP_SUBPROC_501"), deepErrText);
+        assertTrue(deepErrText.contains("[REDACTED:KV_SECRET_COMPOUND_DEPTH_EXCEEDED:LINE_"), deepErrText);
+
+        // Run Case 2: Char limit exceeded
+        ByteArrayOutputStream limitOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream limitErr = new ByteArrayOutputStream();
+        int limitCode = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", limitPy), 400L, 400L, 4096, 512)
+                .run(new ByteArrayInputStream(initReq), limitOut, new PrintStream(limitErr, true, StandardCharsets.UTF_8));
+        String limitErrText = limitErr.toString(StandardCharsets.UTF_8);
+        assertEquals(0, limitCode, limitErrText);
+        assertFalse(limitErrText.contains("FAKE_LIMIT_SUBPROC_502"), limitErrText);
+        assertTrue(limitErrText.contains("[REDACTED:KV_SECRET_COMPOUND_LIMIT_EXCEEDED:LINE_"), limitErrText);
+
+        // Run Case 3: Mismatched delimiter
+        ByteArrayOutputStream mismatchOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream mismatchErr = new ByteArrayOutputStream();
+        int mismatchCode = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", mismatchPy), 400L, 400L, 4096, 512)
+                .run(new ByteArrayInputStream(initReq), mismatchOut, new PrintStream(mismatchErr, true, StandardCharsets.UTF_8));
+        String mismatchErrText = mismatchErr.toString(StandardCharsets.UTF_8);
+        assertEquals(0, mismatchCode, mismatchErrText);
+        assertFalse(mismatchErrText.contains("FAKE_MISMATCH_SUBPROC_503"), mismatchErrText);
+        assertFalse(mismatchErrText.contains("FAKE_MISMATCH_AFTER_504"), mismatchErrText);
+        assertTrue(mismatchErrText.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_"), mismatchErrText);
+    }
 }

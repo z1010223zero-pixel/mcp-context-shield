@@ -224,13 +224,26 @@ public final class RedactionEngine {
 
     /**
      * Stateful line-by-line redactor for streaming outputs (e.g. upstream stderr or non-JSON stdout).
-     * Tracks multi-line PEM private key blocks across line boundaries in O(1) memory and fails closed
-     * if a BEGIN marker is not yet closed, while still applying all single-line rules.
+     * Tracks BOTH multi-line PEM private key blocks AND multi-line compound sensitive values ({...} / [...])
+     * across line boundaries in O(1) memory, enforcing explicit depth ({@link #MAX_COMPOUND_NESTING_DEPTH})
+     * and char ({@link #MAX_COMPOUND_VALUE_CHARS}) bounds, failing closed on unclosed/over-limit/mismatched
+     * shapes, and recovering cleanly for subsequent normal diagnostic records once balanced blocks close.
      */
     public final class StreamingLineRedactor {
         private boolean inPrivateKeyBlock = false;
         private int privateKeyLineIndex = 0;
         private Consumer<Boolean> stateTransitionObserver;
+
+        // O(1)-memory cross-line state for multi-line compound sensitive values (CS-003)
+        private final char[] compoundStack = new char[MAX_COMPOUND_NESTING_DEPTH];
+        private int compoundDepth = 0;
+        private boolean compoundEscapedJson = false;
+        private int compoundCharsConsumed = 0;
+        private int compoundLineIndex = 0;
+        private String compoundFailClosedTag = null;
+
+        private enum CompoundStepKind { CLOSED, STILL_OPEN, FAILED_CLOSED }
+        private record CompoundStep(CompoundStepKind kind, int endExclusive, String tag, boolean emptyBenign) {}
 
         public synchronized boolean isInPrivateKeyBlock() {
             return inPrivateKeyBlock;
@@ -238,6 +251,18 @@ public final class RedactionEngine {
 
         public synchronized int getPrivateKeyLineIndex() {
             return privateKeyLineIndex;
+        }
+
+        public synchronized boolean isInCompoundBlock() {
+            return compoundDepth > 0 || compoundFailClosedTag != null;
+        }
+
+        public synchronized int getCompoundDepth() {
+            return compoundDepth;
+        }
+
+        public synchronized String getCompoundFailClosedTag() {
+            return compoundFailClosedTag;
         }
 
         synchronized void setStateTransitionObserver(Consumer<Boolean> observer) {
@@ -260,11 +285,112 @@ public final class RedactionEngine {
             }
         }
 
+        private void resetCompoundState() {
+            compoundDepth = 0;
+            compoundEscapedJson = false;
+            compoundCharsConsumed = 0;
+            compoundLineIndex = 0;
+        }
+
+        private void latchCompoundFailClosed(String tag) {
+            compoundDepth = 0;
+            compoundEscapedJson = false;
+            compoundFailClosedTag = tag;
+        }
+
+        private CompoundStep advanceCompoundInLine(String s, int startPos) {
+            boolean inString = false;
+            boolean hasNonWsContent = false;
+            int backslashCount = 0;
+            int len = s.length();
+
+            for (int i = startPos; i < len; i++) {
+                compoundCharsConsumed++;
+                if (compoundCharsConsumed > MAX_COMPOUND_VALUE_CHARS) {
+                    latchCompoundFailClosed("KV_SECRET_COMPOUND_LIMIT_EXCEEDED");
+                    return new CompoundStep(CompoundStepKind.FAILED_CLOSED, len, compoundFailClosedTag, false);
+                }
+                char c = s.charAt(i);
+                if (c == '\\') {
+                    backslashCount++;
+                    if (compoundDepth > 0) {
+                        hasNonWsContent = true;
+                    }
+                    continue;
+                }
+                boolean quoteDelimiter = (c == '"') && (compoundEscapedJson ? (backslashCount == 1) : ((backslashCount & 1) == 0));
+                backslashCount = 0;
+
+                if (inString) {
+                    if (quoteDelimiter) {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (quoteDelimiter) {
+                    inString = true;
+                    hasNonWsContent = true;
+                    continue;
+                }
+                if (c == '{' || c == '[') {
+                    if (compoundDepth > 0) {
+                        hasNonWsContent = true;
+                    }
+                    if (compoundDepth >= MAX_COMPOUND_NESTING_DEPTH) {
+                        latchCompoundFailClosed("KV_SECRET_COMPOUND_DEPTH_EXCEEDED");
+                        return new CompoundStep(CompoundStepKind.FAILED_CLOSED, len, compoundFailClosedTag, false);
+                    }
+                    compoundStack[compoundDepth++] = (c == '{') ? '}' : ']';
+                    continue;
+                }
+                if (c == '}' || c == ']') {
+                    if (compoundDepth == 0 || compoundStack[compoundDepth - 1] != c) {
+                        latchCompoundFailClosed("KV_SECRET_COMPOUND_UNCLOSED");
+                        return new CompoundStep(CompoundStepKind.FAILED_CLOSED, len, compoundFailClosedTag, false);
+                    }
+                    compoundDepth--;
+                    if (compoundDepth == 0) {
+                        resetCompoundState();
+                        return new CompoundStep(CompoundStepKind.CLOSED, i + 1, "KV_SECRET_COMPOUND", !hasNonWsContent);
+                    }
+                    continue;
+                }
+                if (!Character.isWhitespace(c)) {
+                    hasNonWsContent = true;
+                }
+            }
+
+            if (inString) {
+                latchCompoundFailClosed("KV_SECRET_COMPOUND_UNCLOSED");
+                return new CompoundStep(CompoundStepKind.FAILED_CLOSED, len, compoundFailClosedTag, false);
+            }
+            // Account for line terminator in cross-line char budget
+            compoundCharsConsumed++;
+            if (compoundCharsConsumed > MAX_COMPOUND_VALUE_CHARS) {
+                latchCompoundFailClosed("KV_SECRET_COMPOUND_LIMIT_EXCEEDED");
+                return new CompoundStep(CompoundStepKind.FAILED_CLOSED, len, compoundFailClosedTag, false);
+            }
+            return new CompoundStep(CompoundStepKind.STILL_OPEN, len, "KV_SECRET_COMPOUND", false);
+        }
+
         public synchronized String redactStreamLine(String line) {
             if (line == null || line.isEmpty()) {
                 if (inPrivateKeyBlock) {
                     privateKeyLineIndex++;
                     return "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
+                }
+                if (compoundFailClosedTag != null) {
+                    compoundLineIndex++;
+                    return "[REDACTED:" + compoundFailClosedTag + ":LINE_" + compoundLineIndex + "]";
+                }
+                if (compoundDepth > 0) {
+                    compoundLineIndex++;
+                    compoundCharsConsumed++;
+                    if (compoundCharsConsumed > MAX_COMPOUND_VALUE_CHARS) {
+                        latchCompoundFailClosed("KV_SECRET_COMPOUND_LIMIT_EXCEEDED");
+                        return "[REDACTED:" + compoundFailClosedTag + ":LINE_" + compoundLineIndex + "]";
+                    }
+                    return "[REDACTED:KV_SECRET_COMPOUND:LINE_" + compoundLineIndex + "]";
                 }
                 return "";
             }
@@ -285,31 +411,78 @@ public final class RedactionEngine {
                     return out.toString();
                 }
 
+                if (compoundFailClosedTag != null) {
+                    compoundLineIndex++;
+                    out.append("[REDACTED:").append(compoundFailClosedTag).append(":LINE_").append(compoundLineIndex).append(']');
+                    return out.toString();
+                }
+
+                if (compoundDepth > 0) {
+                    int currentLineIdx = ++compoundLineIndex;
+                    CompoundStep step = advanceCompoundInLine(remaining, 0);
+                    if (step.kind == CompoundStepKind.CLOSED) {
+                        out.append("[REDACTED:KV_SECRET_COMPOUND:LINE_").append(currentLineIdx).append(']');
+                        remaining = remaining.substring(step.endExclusive);
+                        continue;
+                    }
+                    out.append("[REDACTED:").append(step.tag).append(":LINE_").append(currentLineIdx).append(']');
+                    return out.toString();
+                }
+
                 Matcher beginMatcher = PEM_BEGIN_LINE.matcher(remaining);
-                if (!beginMatcher.find()) {
+                boolean hasPem = beginMatcher.find();
+                Matcher compoundMatcher = COMPOUND_SENSITIVE_HEADER.matcher(remaining);
+                boolean hasCompound = compoundMatcher.find();
+
+                if (!hasPem && !hasCompound) {
                     out.append(redactText(remaining).redactedText());
                     return out.toString();
                 }
 
-                if (beginMatcher.start() > 0) {
-                    out.append(redactText(remaining.substring(0, beginMatcher.start())).redactedText());
-                }
-                enterPrivateKeyBlock();
-                Matcher endMatcher = PEM_END_LINE.matcher(remaining);
-                if (endMatcher.find(beginMatcher.end())) {
+                if (hasPem && (!hasCompound || beginMatcher.start() <= compoundMatcher.start())) {
+                    if (beginMatcher.start() > 0) {
+                        out.append(redactText(remaining.substring(0, beginMatcher.start())).redactedText());
+                    }
+                    enterPrivateKeyBlock();
+                    Matcher endMatcher = PEM_END_LINE.matcher(remaining);
+                    if (endMatcher.find(beginMatcher.end())) {
+                        out.append("[REDACTED:PRIVATE_KEY:LINE_1]");
+                        exitPrivateKeyBlock();
+                        remaining = remaining.substring(endMatcher.end());
+                        continue;
+                    }
                     out.append("[REDACTED:PRIVATE_KEY:LINE_1]");
-                    exitPrivateKeyBlock();
-                    remaining = remaining.substring(endMatcher.end());
+                    return out.toString();
+                }
+
+                // Compound sensitive header starts earliest on this line
+                int headerStart = compoundMatcher.start();
+                int openPos = compoundMatcher.end();
+                if (headerStart > 0) {
+                    out.append(redactText(remaining.substring(0, headerStart)).redactedText());
+                }
+                out.append(remaining, headerStart, openPos);
+                resetCompoundState();
+                compoundEscapedJson = (compoundMatcher.group(1) != null);
+                compoundLineIndex = 1;
+                CompoundStep step = advanceCompoundInLine(remaining, openPos);
+                if (step.kind == CompoundStepKind.CLOSED) {
+                    if (step.emptyBenign) {
+                        out.append(remaining, openPos, step.endExclusive);
+                    } else {
+                        out.append("[REDACTED:KV_SECRET_COMPOUND]");
+                    }
+                    remaining = remaining.substring(step.endExclusive);
                     continue;
                 }
-                out.append("[REDACTED:PRIVATE_KEY:LINE_1]");
+                out.append("[REDACTED:").append(step.tag).append(":LINE_1]");
                 return out.toString();
             }
             return out.toString();
         }
 
         /**
-         * O(1)-memory incremental PEM state scanner for oversized/discarded logical lines (CS-006).
+         * O(1)-memory incremental PEM and compound-value state scanner for oversized/discarded logical lines (CS-006, CS-003).
          * Uses a 128-char sliding overlap strictly larger than the bounded 97-char max PEM marker length
          * ({@link #MAX_PEM_LABEL_PREFIX_CHARS} = 64) and defers EOL-only matching to {@link OversizedLinePemTracker#finishLine()},
          * guaranteeing chunk-split-invariant state transitions identical to whole-line scanning.
@@ -322,14 +495,27 @@ public final class RedactionEngine {
             static final int OVERLAP_CHARS = 128;
             private final StringBuilder window = new StringBuilder(384);
             private final boolean startedInPrivateKeyBlock = inPrivateKeyBlock;
+            private final boolean startedInCompoundBlock = (compoundDepth > 0 || compoundFailClosedTag != null);
             private boolean transitioned = false;
+            private boolean compoundInString = false;
+            private int compoundBackslashCount = 0;
 
             public void acceptChunk(String chunk) {
                 if (chunk == null || chunk.isEmpty()) {
                     return;
                 }
                 synchronized (StreamingLineRedactor.this) {
-                    window.append(chunk);
+                    int chunkPos = 0;
+                    if (!inPrivateKeyBlock && compoundFailClosedTag == null && compoundDepth > 0) {
+                        chunkPos = advanceOversizedCompoundChars(chunk, 0);
+                        if (chunkPos >= chunk.length()) {
+                            return;
+                        }
+                    }
+                    if (!inPrivateKeyBlock && compoundFailClosedTag != null) {
+                        return;
+                    }
+                    window.append(chunk, chunkPos, chunk.length());
                     advanceState(PEM_BEGIN_STREAM, true);
                 }
             }
@@ -343,23 +529,86 @@ public final class RedactionEngine {
                     if (startedInPrivateKeyBlock && !transitioned && inPrivateKeyBlock) {
                         privateKeyLineIndex++;
                     }
+                    if (!inPrivateKeyBlock) {
+                        if (compoundFailClosedTag != null) {
+                            if (startedInCompoundBlock) {
+                                compoundLineIndex++;
+                            }
+                        } else if (compoundDepth > 0) {
+                            if (compoundInString) {
+                                latchCompoundFailClosed("KV_SECRET_COMPOUND_UNCLOSED");
+                            } else {
+                                compoundCharsConsumed++;
+                                if (compoundCharsConsumed > MAX_COMPOUND_VALUE_CHARS) {
+                                    latchCompoundFailClosed("KV_SECRET_COMPOUND_LIMIT_EXCEEDED");
+                                }
+                            }
+                            if (startedInCompoundBlock) {
+                                compoundLineIndex++;
+                            }
+                        }
+                    }
+                    compoundInString = false;
+                    compoundBackslashCount = 0;
                 }
+            }
+
+            private int advanceOversizedCompoundChars(String text, int startPos) {
+                int len = text.length();
+                for (int i = startPos; i < len; i++) {
+                    compoundCharsConsumed++;
+                    if (compoundCharsConsumed > MAX_COMPOUND_VALUE_CHARS) {
+                        latchCompoundFailClosed("KV_SECRET_COMPOUND_LIMIT_EXCEEDED");
+                        return len;
+                    }
+                    char c = text.charAt(i);
+                    if (c == '\\') {
+                        compoundBackslashCount++;
+                        continue;
+                    }
+                    boolean quoteDelimiter = (c == '"') && (compoundEscapedJson ? (compoundBackslashCount == 1) : ((compoundBackslashCount & 1) == 0));
+                    compoundBackslashCount = 0;
+
+                    if (compoundInString) {
+                        if (quoteDelimiter) {
+                            compoundInString = false;
+                        }
+                        continue;
+                    }
+                    if (quoteDelimiter) {
+                        compoundInString = true;
+                        continue;
+                    }
+                    if (c == '{' || c == '[') {
+                        if (compoundDepth >= MAX_COMPOUND_NESTING_DEPTH) {
+                            latchCompoundFailClosed("KV_SECRET_COMPOUND_DEPTH_EXCEEDED");
+                            return len;
+                        }
+                        compoundStack[compoundDepth++] = (c == '{') ? '}' : ']';
+                        continue;
+                    }
+                    if (c == '}' || c == ']') {
+                        if (compoundDepth == 0 || compoundStack[compoundDepth - 1] != c) {
+                            latchCompoundFailClosed("KV_SECRET_COMPOUND_UNCLOSED");
+                            return len;
+                        }
+                        compoundDepth--;
+                        if (compoundDepth == 0) {
+                            resetCompoundState();
+                            compoundInString = false;
+                            compoundBackslashCount = 0;
+                            return i + 1;
+                        }
+                    }
+                }
+                return len;
             }
 
             private void advanceState(Pattern beginPattern, boolean retainOverlap) {
                 String text = window.toString();
                 int pos = 0;
                 while (pos < text.length()) {
-                    if (!inPrivateKeyBlock) {
-                        Matcher m = beginPattern.matcher(text);
-                        if (m.find(pos)) {
-                            enterPrivateKeyBlock();
-                            transitioned = true;
-                            pos = m.end();
-                            continue;
-                        }
-                        break;
-                    } else {
+                    if (inPrivateKeyBlock) {
                         Matcher m = PEM_END_LINE.matcher(text);
                         if (m.find(pos)) {
                             exitPrivateKeyBlock();
@@ -368,6 +617,43 @@ public final class RedactionEngine {
                             continue;
                         }
                         break;
+                    }
+                    if (compoundFailClosedTag != null) {
+                        pos = text.length();
+                        break;
+                    }
+                    if (compoundDepth > 0) {
+                        pos = advanceOversizedCompoundChars(text, pos);
+                        if (compoundDepth > 0 || compoundFailClosedTag != null) {
+                            // Consumed entire remaining window while inside compound block; clear window to avoid double-scanning overlap
+                            window.setLength(0);
+                            return;
+                        }
+                        continue;
+                    }
+                    Matcher pemMatcher = beginPattern.matcher(text);
+                    boolean hasPem = pemMatcher.find(pos);
+                    Matcher compMatcher = COMPOUND_SENSITIVE_HEADER.matcher(text);
+                    boolean hasComp = compMatcher.find(pos);
+                    if (!hasPem && !hasComp) {
+                        break;
+                    }
+                    if (hasPem && (!hasComp || pemMatcher.start() <= compMatcher.start())) {
+                        enterPrivateKeyBlock();
+                        transitioned = true;
+                        pos = pemMatcher.end();
+                        continue;
+                    }
+                    // Enter compound block from oversized line
+                    resetCompoundState();
+                    compoundEscapedJson = (compMatcher.group(1) != null);
+                    compoundLineIndex = 1;
+                    compoundInString = false;
+                    compoundBackslashCount = 0;
+                    pos = advanceOversizedCompoundChars(text, compMatcher.end());
+                    if (compoundDepth > 0 || compoundFailClosedTag != null) {
+                        window.setLength(0);
+                        return;
                     }
                 }
                 if (retainOverlap) {
