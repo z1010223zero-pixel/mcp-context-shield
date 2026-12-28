@@ -2,7 +2,7 @@
 
 Java 21 single-upstream `stdio` MCP proxy focused on **verifiable, line-number-preserving context compression and egress redaction for Java/JVM fault troubleshooting**.
 
-> **Status**: v0.1 internal vertical prototype (private repository). Not approved for public open-source release until real-client end-to-end receipts and independent audit verification pass.
+> **Status**: v0.1 vertical prototype undergoing Stage 1 validation and independent audit. Not approved for v0.1 release until real-client end-to-end receipts and independent audit verification pass.
 
 ## Key Properties
 - **Same-version in/out**: Classic (`2025-11-25`) and Modern (`2026-07-28`) passthrough with zero cross-version translation.
@@ -40,6 +40,7 @@ java -jar shield-stdio/target/shield-stdio-0.1.0-SNAPSHOT.jar stats --stats-log 
 - Architecture & tech choices: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 - Acceptance criteria: [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)
+- Stage 1 real-client validation guide: [docs/CLIENT_VALIDATION.md](docs/CLIENT_VALIDATION.md)
 - Independent review tracker: [docs/REVIEW_TRACKER.md](docs/REVIEW_TRACKER.md)
 - Protocol compatibility matrix: [PROTOCOL_MATRIX.md](PROTOCOL_MATRIX.md)
 - Threat model & security boundaries: [SECURITY.md](SECURITY.md)

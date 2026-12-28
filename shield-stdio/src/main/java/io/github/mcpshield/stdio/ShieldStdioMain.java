@@ -18,14 +18,18 @@ import java.util.List;
 public final class ShieldStdioMain {
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && ("--help".equals(args[0]) || "-h".equals(args[0]))) {
+            printUsage();
+            return;
+        }
         if (args.length > 0 && "stats".equals(args[0])) {
             Path statsPath = Path.of(System.getProperty("user.home"), ".mcp-context-shield", "stats.jsonl");
             for (int i = 1; i < args.length; i++) {
                 if ("--stats-log".equals(args[i]) && i + 1 < args.length) {
-                    statsPath = Path.of(args[++i]);
+                    statsPath = ShieldConfig.expandUserHome(args[++i]);
                 }
             }
-            printStats(statsPath);
+            System.out.print(formatStats(statsPath));
             return;
         }
 
@@ -72,10 +76,9 @@ public final class ShieldStdioMain {
         System.exit(exitCode);
     }
 
-    private static void printStats(Path statsPath) throws Exception {
-        if (!Files.exists(statsPath)) {
-            System.out.println("No stats file found at: " + statsPath);
-            return;
+    static String formatStats(Path statsPath) throws Exception {
+        if (statsPath == null || !Files.exists(statsPath)) {
+            return "No stats file found at: " + statsPath + System.lineSeparator();
         }
         ObjectMapper mapper = new ObjectMapper();
         long calls = 0, compressed = 0, denied = 0, redactions = 0;
@@ -87,7 +90,7 @@ public final class ShieldStdioMain {
             JsonNode n = mapper.readTree(line);
             calls++;
             String action = n.path("action").asText("");
-            if ("COMPRESSED".equals(action)) {
+            if (action.startsWith("COMPRESSED")) {
                 compressed++;
             } else if (action.contains("DENIED") || action.contains("REJECT")) {
                 denied++;
@@ -96,13 +99,15 @@ public final class ShieldStdioMain {
             rawTok += n.path("estRawTokens").asLong(0);
             outTok += n.path("estOutTokens").asLong(0);
         }
-        System.out.println("=== MCP Context Shield Stats ===");
-        System.out.println("Events recorded : " + calls);
-        System.out.println("Compressed calls: " + compressed);
-        System.out.println("Policy rejects  : " + denied);
-        System.out.println("Redactions      : " + redactions);
-        System.out.println("Est. raw tokens : " + rawTok);
-        System.out.println("Est. out tokens : " + outTok);
+        return String.join(System.lineSeparator(),
+                "=== MCP Context Shield Stats ===",
+                "Events recorded : " + calls,
+                "Compressed calls: " + compressed,
+                "Policy rejects  : " + denied,
+                "Redactions      : " + redactions,
+                "Est. raw tokens : " + rawTok,
+                "Est. out tokens : " + outTok
+        ) + System.lineSeparator();
     }
 
     private static void printUsage() {

@@ -1,6 +1,8 @@
 package io.github.mcpshield.core;
 
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -65,9 +67,30 @@ public record ShieldConfig(
         return compressAllowlist.contains(toolName);
     }
 
+    /**
+     * Resolves statsLogPath, expanding a leading "~/" to user.home so example configs work cleanly.
+     */
+    public Path resolveStatsPath() {
+        return expandUserHome(statsLogPath);
+    }
+
+    public static Path expandUserHome(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return null;
+        }
+        String trimmed = rawPath.trim();
+        if (trimmed.equals("~")) {
+            return Path.of(System.getProperty("user.home"));
+        }
+        if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+            return Path.of(System.getProperty("user.home"), trimmed.substring(2));
+        }
+        return Path.of(trimmed);
+    }
+
     @SuppressWarnings("unchecked")
     public static ShieldConfig loadYaml(Path path) throws IOException {
-        Yaml yaml = new Yaml();
+        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
         try (InputStream in = Files.newInputStream(path)) {
             Map<String, Object> map = yaml.load(in);
             if (map == null) {

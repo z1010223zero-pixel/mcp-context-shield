@@ -17,7 +17,6 @@ import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -177,7 +176,7 @@ public final class StdioProxyRunner {
                 EvidenceStore.DEFAULT_MAX_QUERY_LENGTH, searchStepBudget, searchTimeoutMs
         );
         JvmLogCompressor compressor = new JvmLogCompressor(config.businessPackagePrefixes());
-        StatsLogger stats = new StatsLogger(config.statsLogPath() != null ? Path.of(config.statsLogPath()) : null);
+        StatsLogger stats = new StatsLogger(config.resolveStatsPath());
         McpProtocolHandler handler = new McpProtocolHandler(
                 config, redactor, store, compressor, stats, sessionId, upstreamId
         );
