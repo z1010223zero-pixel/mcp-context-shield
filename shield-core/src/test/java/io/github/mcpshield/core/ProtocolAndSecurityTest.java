@@ -1820,4 +1820,149 @@ class ProtocolAndSecurityTest {
             }
         }
     }
+
+    @Test
+    void cs003CompoundValuesDifferentialEquivalenceAcrossStructuredTextEncodedAndStrictEgress() throws Exception {
+        RedactionEngine engine = new RedactionEngine();
+        List<String> secretFrags = List.of("fake_obj_val_201", "987654", "fake_arr_el_202", "fake_arr_el_203");
+
+        // 1. Differential equivalence: same protected compound object & array + benign sibling across 6 representations
+        String rawJson = "{\"credentials\":{\"user\":\"svc\",\"val\":\"fake_obj_val_201\",\"pin\":987654,\"nested\":[\"fake_arr_el_202\"]},\"secret\":[\"fake_arr_el_203\"],\"cause\":\"Caused by: CompoundSiblingKeep\"}";
+
+        // 1a. Structured JSON tree
+        var tree = mapper.readTree(rawJson);
+        assertTrue(engine.redactJsonTree(tree) >= 4);
+        String structOut = mapper.writeValueAsString(tree);
+
+        // 1b. Raw nested JSON literal in text
+        String rawTextOut = engine.redactText("payload=" + rawJson).redactedText();
+
+        // 1c. Escaped JSON in text
+        String escapedJson = rawJson.replace("\"", "\\\"");
+        String escapedOut = engine.redactText("escaped=" + escapedJson).redactedText();
+
+        // 1d. Plain KV compound in text
+        String plainKv = "credentials={\"user\":\"svc\",\"val\":\"fake_obj_val_201\",\"pin\":987654,\"nested\":[\"fake_arr_el_202\"]} secret=[\"fake_arr_el_203\"] cause=\"Caused by: CompoundSiblingKeep\"";
+        String plainOut = engine.redactText(plainKv).redactedText();
+
+        // 1e. URL-encoded compound in text
+        String urlEnc = "%22credentials%22%3A%7B%22val%22%3A%22fake_obj_val_201%22%2C%22pin%22%3A987654%2C%22nested%22%3A%5B%22fake_arr_el_202%22%5D%7D%2C%22secret%22%3A%5B%22fake_arr_el_203%22%5D%2C%22cause%22%3A%22CompoundSiblingKeep%22";
+        String urlOut = engine.redactText(urlEnc).redactedText();
+
+        // 1f. Pretty-printed multi-line JSON compound in text (exact 1-to-1 line preservation)
+        String prettyMulti = "{\n"
+                + "  \"credentials\": {\n"
+                + "    \"val\": \"fake_obj_val_201\",\n"
+                + "    \"pin\": 987654,\n"
+                + "    \"nested\": [\"fake_arr_el_202\"]\n"
+                + "  },\n"
+                + "  \"secret\": [\n"
+                + "    \"fake_arr_el_203\"\n"
+                + "  ],\n"
+                + "  \"cause\": \"Caused by: CompoundSiblingKeep\"\n"
+                + "}";
+        String multiOut = engine.redactText(prettyMulti).redactedText();
+        assertEquals(prettyMulti.split("\n", -1).length, multiOut.split("\n", -1).length, "Multi-line compound must preserve exact line count");
+
+        for (String out : List.of(structOut, rawTextOut, escapedOut, plainOut, urlOut, multiOut)) {
+            for (String frag : secretFrags) {
+                assertFalse(out.contains(frag), "Compound secret leaked (" + frag + ") in: " + out);
+            }
+            assertTrue(out.contains("CompoundSiblingKeep"), "Benign sibling lost in: " + out);
+        }
+
+        // 2. Incomplete / truncated compound values fail closed without losing unrelated next-line evidence
+        String truncMidString = "{\"credentials\":{\"user\":\"svc\",\"val\":\"fake_trunc_204\nCaused by: Line2AfterTrunc";
+        String truncMidOut = engine.redactText(truncMidString).redactedText();
+        assertFalse(truncMidOut.contains("fake_trunc_204"));
+        assertTrue(truncMidOut.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED]"));
+        assertTrue(truncMidOut.contains("\nCaused by: Line2AfterTrunc"));
+        assertEquals(2, truncMidOut.split("\n", -1).length);
+
+        String truncMulti = "\"credentials\": {\n  \"val\": \"fake_ml_trunc_205";
+        String truncMultiOut = engine.redactText(truncMulti).redactedText();
+        assertFalse(truncMultiOut.contains("fake_ml_trunc_205"));
+        assertTrue(truncMultiOut.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_1]"));
+        assertTrue(truncMultiOut.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_2]"));
+
+        String truncUrl = "%22credentials%22%3A%7B%22val%22%3A%22fake_url_trunc_206";
+        String truncUrlOut = engine.redactText(truncUrl).redactedText();
+        assertFalse(truncUrlOut.contains("fake_url_trunc_206"));
+        assertTrue(truncUrlOut.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED]"));
+
+        // 3. Unsupported shapes (nesting > MAX_COMPOUND_NESTING_DEPTH and mismatched delimiters) fail closed explicitly
+        String deepNested = "{\"credentials\":" + "{".repeat(RedactionEngine.MAX_COMPOUND_NESTING_DEPTH + 3)
+                + "\"v\":\"fake_deep_207\"" + "}".repeat(RedactionEngine.MAX_COMPOUND_NESTING_DEPTH + 3) + "}";
+        String deepOut = engine.redactText(deepNested).redactedText();
+        assertFalse(deepOut.contains("fake_deep_207"));
+        assertTrue(deepOut.contains("[REDACTED:KV_SECRET_COMPOUND_DEPTH_EXCEEDED]"));
+
+        String mismatched = "{\"credentials\":{\"val\":\"fake_mismatch_208\"]}";
+        String mismatchOut = engine.redactText(mismatched).redactedText();
+        assertFalse(mismatchOut.contains("fake_mismatch_208"));
+        assertTrue(mismatchOut.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED]"));
+
+        // 4. Negative controls: benign empty compounds stay intact identically to structured JSON
+        String emptyJson = "{\"credentials\":{},\"secret\":[],\"cause\":\"Caused by: EmptyCompoundKeep\"}";
+        assertEquals(emptyJson, engine.redactText(emptyJson).redactedText());
+        String emptyUrl = "%22credentials%22%3A%7B%7D,%22secret%22%3A%5B%5D,%22cause%22%3A%22EmptyUrlKeep%22";
+        assertEquals(emptyUrl, engine.redactText(emptyUrl).redactedText());
+
+        // 5. Strict egress verification: compressed tools/call + shield_read_chunk (1-to-1 lines), error/_meta, stderr
+        StringBuilder logPayload = new StringBuilder();
+        logPayload.append("2026-12-29 WARN ").append(rawJson).append("\n");
+        logPayload.append("2026-12-29 WARN ").append(truncUrl).append("\n");
+        logPayload.append("2026-12-29 ERROR ").append(emptyJson).append(" java.lang.IllegalStateException: cs003-compound-egress\n");
+        for (int i = 0; i < 60; i++) {
+            logPayload.append("2026-12-29 INFO filler line ").append(i).append(" padding_for_compression_threshold\n");
+        }
+        ShieldConfig cfg = strictConfig(null, Set.of("get_logs"), true);
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, engine, new EvidenceStore(300, 1024 * 1024),
+                new JvmLogCompressor(List.of("com.example.")),
+                new StatsLogger(null), "sess-cs003-comp", "up-cs003-comp"
+        );
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}");
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_logs\"}]}}");
+
+        String summary = invokeToolAndGetText(handler, 3, "get_logs", logPayload.toString());
+        for (String frag : List.of("fake_obj_val_201", "987654", "fake_arr_el_202", "fake_arr_el_203", "fake_url_trunc_206")) {
+            assertFalse(summary.contains(frag));
+        }
+        assertTrue(summary.contains("cs003-compound-egress"));
+
+        String handleId = summary.lines().filter(l -> l.startsWith("handle_id: ")).findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+        McpProtocolHandler.Action chunkAct = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + handleId + "\",\"start_line\":1,\"end_line\":3}}}"
+        );
+        String chunkText = mapper.readTree(chunkAct.respondToClient()).path("result").path("content").get(0).path("text").asText();
+        for (String frag : List.of("fake_obj_val_201", "987654", "fake_arr_el_202", "fake_arr_el_203", "fake_url_trunc_206")) {
+            assertFalse(chunkText.contains(frag));
+        }
+        assertTrue(chunkText.contains("1: 2026-12-29 WARN {\"credentials\":[REDACTED:KV_SECRET_COMPOUND],\"secret\":[REDACTED:KV_SECRET_COMPOUND],\"cause\":\"Caused by: CompoundSiblingKeep\"}"));
+        assertTrue(chunkText.contains("2: 2026-12-29 WARN %22credentials%22%3A[REDACTED:KV_SECRET_COMPOUND_UNCLOSED]"));
+        assertTrue(chunkText.contains("3: 2026-12-29 ERROR {\"credentials\":{},\"secret\":[],\"cause\":\"Caused by: EmptyCompoundKeep\"} java.lang.IllegalStateException: cs003-compound-egress"));
+
+        // error/_meta strict egress (structured + text compound)
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{}}}");
+        String errResp = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"fail \\\"credentials\\\":{\\\"val\\\":\\\"fake_err_comp_209\\\"},\\\"cause\\\":\\\"ErrKeep\\\"\"},\"_meta\":{\"credentials\":{\"k\":\"fake_meta_comp_210\",\"n\":112233},\"note\":\"MetaKeep\"}}"
+        ).respondToClient();
+        assertFalse(errResp.contains("fake_err_comp_209"));
+        assertFalse(errResp.contains("fake_meta_comp_210"));
+        assertFalse(errResp.contains("112233"));
+        assertTrue(errResp.contains("ErrKeep"));
+        assertTrue(errResp.contains("MetaKeep"));
+
+        // stderr streaming egress
+        RedactionEngine.StreamingLineRedactor sr = engine.newStreamingLineRedactor();
+        String stderrOut = sr.redactStreamLine("err " + rawJson);
+        for (String frag : secretFrags) {
+            assertFalse(stderrOut.contains(frag));
+        }
+        assertTrue(stderrOut.contains("CompoundSiblingKeep"));
+    }
 }

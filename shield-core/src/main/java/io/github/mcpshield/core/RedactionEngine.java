@@ -56,6 +56,28 @@ public final class RedactionEngine {
             "(?i)^(?:" + SENSITIVE_KEY_ALT + ")$"
     );
 
+    /**
+     * Explicit conservative bounds for deterministic compound-value ({...} / [...]) redaction in text (CS-003).
+     * Shapes exceeding these bounds or lacking a balanced closing delimiter fail closed rather than silently degrading.
+     */
+    public static final int MAX_COMPOUND_NESTING_DEPTH = 32;
+    public static final int MAX_COMPOUND_VALUE_CHARS = 65_536;
+
+    private static final Pattern COMPOUND_SENSITIVE_HEADER = Pattern.compile(
+            "(?i)(?<!REDACTED:)(?:"
+                    + "(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\"\\s*:\\s*)"
+                    + "|((?<!\\\\)\"(?:" + SENSITIVE_KEY_ALT + ")\"\\s*:\\s*)"
+                    + "|(\\b(?:" + SENSITIVE_KEY_ALT + ")\\s*[:=]\\s*)"
+                    + ")(?=[{\\[])"
+    );
+
+    private static final Pattern URLENCODED_COMPOUND_HEADER = Pattern.compile(
+            "(?i)(?<!REDACTED:)(?:"
+                    + "(%22(?:" + SENSITIVE_KEY_ALT + ")%22(?:%20|\\+)*%3A(?:%20|\\+)*)"
+                    + "|(\\b(?:" + SENSITIVE_KEY_ALT + ")(?:%3D|%3A))"
+                    + ")(?=%7B|%5B)"
+    );
+
     private static final List<Rule> RULES = List.of(
             // 1. Complete multi-line PEM private keys MUST run first and preserve exact newline count.
             new Rule(
@@ -369,6 +391,20 @@ public final class RedactionEngine {
         String current = input;
         int totalCount = 0;
 
+        // 0. Deterministic balanced-delimiter redaction for compound sensitive values ({...} / [...],
+        //    including raw nested JSON, escaped JSON, plain KV, and URL-encoded %7B/%5B forms) with
+        //    explicit depth/length caps and fail-closed handling for unclosed or unsupported shapes (CS-003).
+        RedactionResult compoundRes = redactCompoundSensitiveValues(current);
+        if (compoundRes.redactionCount() > 0) {
+            current = compoundRes.redactedText();
+            totalCount += compoundRes.redactionCount();
+        }
+        RedactionResult urlCompoundRes = redactUrlEncodedCompoundValues(current);
+        if (urlCompoundRes.redactionCount() > 0) {
+            current = urlCompoundRes.redactedText();
+            totalCount += urlCompoundRes.redactionCount();
+        }
+
         for (Rule rule : RULES) {
             Matcher matcher = rule.pattern().matcher(current);
             StringBuilder sb = new StringBuilder(current.length());
@@ -412,7 +448,11 @@ public final class RedactionEngine {
                 String origKey = entry.getKey();
                 JsonNode val = entry.getValue();
                 boolean keySensitive = parentKeySensitive || SENSITIVE_JSON_KEY.matcher(origKey).matches();
-                if (val != null && val.isTextual()) {
+                if (val != null && val.isNumber() && keySensitive) {
+                    count.incrementAndGet();
+                    val = TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]");
+                    obj.set(origKey, val);
+                } else if (val != null && val.isTextual()) {
                     String rawVal = val.asText();
                     if (keySensitive
                             && !rawVal.isEmpty()
@@ -442,7 +482,10 @@ public final class RedactionEngine {
         } else if (node instanceof ArrayNode arr) {
             for (int i = 0; i < arr.size(); i++) {
                 JsonNode val = arr.get(i);
-                if (val != null && val.isTextual()) {
+                if (val != null && val.isNumber() && parentKeySensitive) {
+                    count.incrementAndGet();
+                    arr.set(i, TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]"));
+                } else if (val != null && val.isTextual()) {
                     String rawVal = val.asText();
                     if (parentKeySensitive && !rawVal.isEmpty() && !rawVal.startsWith("[REDACTED:")) {
                         count.incrementAndGet();
@@ -459,6 +502,258 @@ public final class RedactionEngine {
                 }
             }
         }
+    }
+
+    private RedactionResult redactCompoundSensitiveValues(String input) {
+        Matcher m = COMPOUND_SENSITIVE_HEADER.matcher(input);
+        if (!m.find()) {
+            return new RedactionResult(input, 0);
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        int lastEnd = 0;
+        int count = 0;
+        int searchFrom = 0;
+        while (searchFrom < input.length() && m.find(searchFrom)) {
+            boolean escapedJson = (m.group(1) != null);
+            int openPos = m.end();
+            CompoundScan scan = scanBalancedCompound(input, openPos, escapedJson);
+            if (scan.emptyBenign) {
+                searchFrom = scan.endExclusive;
+                continue;
+            }
+            out.append(input, lastEnd, openPos);
+            out.append(formatLinePreservingTag(input.substring(openPos, scan.endExclusive), scan.tag));
+            lastEnd = scan.endExclusive;
+            searchFrom = scan.endExclusive;
+            count++;
+        }
+        if (count == 0) {
+            return new RedactionResult(input, 0);
+        }
+        out.append(input, lastEnd, input.length());
+        return new RedactionResult(out.toString(), count);
+    }
+
+    private record CompoundScan(int endExclusive, String tag, boolean emptyBenign) {}
+
+    private CompoundScan scanBalancedCompound(String s, int openPos, boolean escapedJson) {
+        char[] stack = new char[MAX_COMPOUND_NESTING_DEPTH];
+        int depth = 0;
+        int len = s.length();
+        int scanLimit = Math.min(len, openPos + MAX_COMPOUND_VALUE_CHARS);
+        boolean inString = false;
+        boolean hasNonWsContent = false;
+        int firstLineEnd = findLineEnd(s, openPos);
+
+        int i = openPos;
+        while (i < scanLimit) {
+            char c = s.charAt(i);
+            if (inString) {
+                if (c == '\n' || c == '\r') {
+                    // Unclosed JSON string hit EOL: fail closed to end of current line so subsequent log lines stay intact
+                    return new CompoundScan(i, "KV_SECRET_COMPOUND_UNCLOSED", false);
+                }
+                if (escapedJson) {
+                    if (c == '\\' && i + 1 < scanLimit) {
+                        char next = s.charAt(i + 1);
+                        if (next == '"') {
+                            inString = false;
+                            i += 2;
+                            continue;
+                        }
+                        if (next == '\\' && i + 2 < scanLimit && s.charAt(i + 2) == '"') {
+                            // Double-escaped quote inside escaped JSON string (\\")
+                            i += 3;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    continue;
+                } else {
+                    if (c == '\\' && i + 1 < scanLimit) {
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '"') {
+                        inString = false;
+                    }
+                    i++;
+                    continue;
+                }
+            }
+
+            if (escapedJson && c == '\\' && i + 1 < scanLimit && s.charAt(i + 1) == '"') {
+                inString = true;
+                hasNonWsContent = true;
+                i += 2;
+                continue;
+            }
+            if (!escapedJson && c == '"') {
+                inString = true;
+                hasNonWsContent = true;
+                i++;
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                if (depth > 0) {
+                    hasNonWsContent = true;
+                }
+                if (depth >= MAX_COMPOUND_NESTING_DEPTH) {
+                    int failEnd = (i <= firstLineEnd) ? firstLineEnd : len;
+                    return new CompoundScan(failEnd, "KV_SECRET_COMPOUND_DEPTH_EXCEEDED", false);
+                }
+                stack[depth++] = (c == '{') ? '}' : ']';
+                i++;
+                continue;
+            }
+            if (c == '}' || c == ']') {
+                if (depth == 0 || stack[depth - 1] != c) {
+                    int failEnd = (i <= firstLineEnd) ? firstLineEnd : len;
+                    return new CompoundScan(failEnd, "KV_SECRET_COMPOUND_UNCLOSED", false);
+                }
+                depth--;
+                i++;
+                if (depth == 0) {
+                    return new CompoundScan(i, "KV_SECRET_COMPOUND", !hasNonWsContent);
+                }
+                continue;
+            }
+            if (!Character.isWhitespace(c)) {
+                hasNonWsContent = true;
+            }
+            i++;
+        }
+
+        // Unclosed or exceeded MAX_COMPOUND_VALUE_CHARS: fail closed conservatively
+        String tag = (i >= openPos + MAX_COMPOUND_VALUE_CHARS)
+                ? "KV_SECRET_COMPOUND_LIMIT_EXCEEDED"
+                : "KV_SECRET_COMPOUND_UNCLOSED";
+        return new CompoundScan(len, tag, false);
+    }
+
+    private RedactionResult redactUrlEncodedCompoundValues(String input) {
+        Matcher m = URLENCODED_COMPOUND_HEADER.matcher(input);
+        if (!m.find()) {
+            return new RedactionResult(input, 0);
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        int lastEnd = 0;
+        int count = 0;
+        int searchFrom = 0;
+        while (searchFrom < input.length() && m.find(searchFrom)) {
+            int openPos = m.end();
+            CompoundScan scan = scanUrlEncodedCompound(input, openPos);
+            if (scan.emptyBenign) {
+                searchFrom = scan.endExclusive;
+                continue;
+            }
+            out.append(input, lastEnd, openPos);
+            out.append(formatLinePreservingTag(input.substring(openPos, scan.endExclusive), scan.tag));
+            lastEnd = scan.endExclusive;
+            searchFrom = scan.endExclusive;
+            count++;
+        }
+        if (count == 0) {
+            return new RedactionResult(input, 0);
+        }
+        out.append(input, lastEnd, input.length());
+        return new RedactionResult(out.toString(), count);
+    }
+
+    private CompoundScan scanUrlEncodedCompound(String s, int openPos) {
+        char[] stack = new char[MAX_COMPOUND_NESTING_DEPTH];
+        int depth = 0;
+        int len = s.length();
+        int lineEnd = findLineEnd(s, openPos);
+        int scanLimit = Math.min(lineEnd, openPos + MAX_COMPOUND_VALUE_CHARS);
+        boolean inString = false;
+        boolean hasContent = false;
+
+        int i = openPos;
+        while (i < scanLimit) {
+            if (s.charAt(i) == '%' && i + 2 < scanLimit) {
+                String hex = s.substring(i + 1, i + 3).toUpperCase();
+                if ("22".equals(hex)) {
+                    inString = !inString;
+                    hasContent = true;
+                    i += 3;
+                    continue;
+                }
+                if (!inString) {
+                    if ("7B".equals(hex) || "5B".equals(hex)) {
+                        if (depth > 0) {
+                            hasContent = true;
+                        }
+                        if (depth >= MAX_COMPOUND_NESTING_DEPTH) {
+                            return new CompoundScan(lineEnd, "KV_SECRET_COMPOUND_DEPTH_EXCEEDED", false);
+                        }
+                        stack[depth++] = "7B".equals(hex) ? '}' : ']';
+                        i += 3;
+                        continue;
+                    }
+                    if ("7D".equals(hex) || "5D".equals(hex)) {
+                        char expected = "7D".equals(hex) ? '}' : ']';
+                        if (depth == 0 || stack[depth - 1] != expected) {
+                            return new CompoundScan(lineEnd, "KV_SECRET_COMPOUND_UNCLOSED", false);
+                        }
+                        depth--;
+                        i += 3;
+                        if (depth == 0) {
+                            return new CompoundScan(i, "KV_SECRET_COMPOUND", !hasContent);
+                        }
+                        continue;
+                    }
+                    if ("20".equals(hex)) {
+                        i += 3;
+                        continue;
+                    }
+                }
+                hasContent = true;
+                i += 3;
+                continue;
+            }
+            if (!inString && Character.isWhitespace(s.charAt(i))) {
+                i++;
+                continue;
+            }
+            hasContent = true;
+            i++;
+        }
+        String tag = (i >= openPos + MAX_COMPOUND_VALUE_CHARS)
+                ? "KV_SECRET_COMPOUND_LIMIT_EXCEEDED"
+                : "KV_SECRET_COMPOUND_UNCLOSED";
+        return new CompoundScan(lineEnd, tag, false);
+    }
+
+    private static int findLineEnd(String s, int from) {
+        for (int i = from; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\n' || c == '\r') {
+                return i;
+            }
+        }
+        return s.length();
+    }
+
+    private static String formatLinePreservingTag(String raw, String tag) {
+        if (raw.indexOf('\n') < 0) {
+            return "[REDACTED:" + tag + "]";
+        }
+        String[] lines = raw.split("\n", -1);
+        StringBuilder preserved = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0) {
+                preserved.append('\n');
+            }
+            boolean hasCr = lines[i].endsWith("\r");
+            preserved.append("[REDACTED:").append(tag).append(":LINE_").append(i + 1).append(']');
+            if (hasCr) {
+                preserved.append('\r');
+            }
+        }
+        return preserved.toString();
     }
 
     private String buildReplacement(Rule rule, Matcher matcher) {
