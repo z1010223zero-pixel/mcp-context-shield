@@ -88,3 +88,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-007 · VERIFIED（原异步目录改名路径）**：McpProtocolHandler:164–211 固定接收时路由，子进程测试 973–1009 受控刷新/重名，旧本地请求正常完成，新上游请求恰一次转发、改名后本地请求正常；精确 CI 通过，非所有并发场景均验。
 
 十组合成评测（含两个负例）是离线证据召回；ComparativeEvalTest:111–119 的自建 head/tail 负例策略无检索、131–151 仅筛查返回块，不能声称公平等预算盲测 10:0 或完整缓存已审。Token 是估算；Official SDK Classic E2E 与 Modern 原始子进程互通已覆盖，不等于真实外部交互客户端/固定竞品/Agent 诊断。#2 已闭，#1/#3/#4 仍 OPEN；不宣布发布门槛通过。
+
+## 审核记录 007 · 2026-12-28 22:32（UTC+8）
+
+审核对象：[main@c0e8aa3](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/c0e8aa31884e2756af97909bc0c5c94dcc18b187)，完整 SHA `c0e8aa31884e2756af97909bc0c5c94dcc18b187`；独立模型 GPT-6.2 Astra Ultra。向前 2、落后 0，6 文件；基础保护及独立审计链核实。[精确 CI 52306764023/job 161766991633](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52306764023/job/161766991633) Temurin21.0.13-2，22 core+1 SDK+12 subprocess+4 CLI+1 eval=40/40，零跳过。未本地重跑、未进行攻击或负载试验。
+
+- CS-001/002/005/007 维持原 VERIFIED，#2 closed。
+- **CS-003 · P1 · PARTIAL/OPEN**（[#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)）：完整引号多词/复合字段/普通文本/行数回归实质改善，新协议出口和既有测试过。仍需畸形、不完整、转义文本的保守边界，以及覆盖各出口与截断的合成片段级正反验证；不把完整标记消失当为全段保护证明。未观察真实泄露，不公开未修复细节。
+- **CS-004 · P1 · PARTIAL/OPEN**（[#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)）：上一轮失败及异常终局的归属清理本身通过，锁内归属检查、上游退出及时清理和新顺序恢复测试改善。并发容量边界仍要在失效与冲突时保守处理，不发布混合目录契约；补合成容量压力下失效、合法恢复及同代目录正反例，不禁止正常顺序复用。这是旧路径的验收残项，非新版本引入；源码推演，未观察实际串链。
+- **CS-006 · P2 · PARTIAL/OPEN**（[#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)）：子进程新增测试确认超长逻辑行尾部丢弃、下一真实行恢复和有界读。截断诊断还应采用不含不完整正文的保守占位、保留正确跨行脱敏状态；补片段级两端正反对照、下一行恢复与资源上限，避免仅检查完整标记。未观察真实泄露或资源耗尽。
+
+三个已授权 Issue 已补复验进展和具体防御性验收，保持 OPEN，#2 维持 closed。外部交互客户端、固定竞品/同预算盲测与真实 Agent 仍未验，当前 CI 不代表发布/安全全覆盖。本轮未改开发分支。
