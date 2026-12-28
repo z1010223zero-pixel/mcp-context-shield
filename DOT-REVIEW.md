@@ -50,3 +50,15 @@
 - **CS-004 · P1 · REOPENED（收窄）**：目录变化通知即清空、忽略早发旧列表、顺序分页终页发布及新增 outputSchema/移除工具已由 `ProtocolAndSecurityTest:622–681` 验证。但 `McpProtocolHandler:185–199,431–455,522–532` 回包处理须绑定发起时已知契约和代际，不能只看当前目录；373–403 还需检查完整分页关联及预期 nextCursor。补跨代在途调用、孤立续页等负例，未知/不一致契约默认不压缩。此为源码路径推导，未运行复现。
 
 PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端、Modern 正式客户端、固定竞品和真实模型诊断仍未验，继续限制发布宣称。
+
+## 审核记录 004 · 2026-12-28 17:30（UTC+8）
+
+审核对象：[main@0468b0b](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/0468b0ba572461a0b58a0e1ddd72f8b4cd44b51d)，完整 SHA `0468b0ba572461a0b58a0e1ddd72f8b4cd44b51d`；独立模型 GPT-6.2 Astra Ultra。相对上轮向前 2、落后 0，6 文件，修复 `30b11e4b357159211c83f6bb8a19e3f81b6855e7`。基础保护与审计链核实。精确 [CI 52262589986/job 161619869990](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52262589986/job/161619869990) 原始日志：Temurin 21.0.13+2，`mvn -B test -Dsurefire.useFile=false` 15 core + 1 SDK + 6 子进程 + 1 eval = 23/23，零跳过，package 成功。未在本地重跑或执行攻击/负载测试。
+
+- **CS-001/002 · VERIFIED（原范围）**：先前超容量非逐出、进程退出与有界关停验收仍有效；未将其泛化至所有 I/O 路径。
+- **CS-003 · P1 · REOPENED**，关联 [#1](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1)：ProtocolAndSecurityTest:697–785 新增组合 UTF-8、摘要/缓存/搜索、未知类型/行号测试，已有进展。完整严格出口仍需要不同组合形态与所有出参、统计和诊断元数据的合成覆盖。无实际泄露观察，不公开未修复细节。
+- **CS-004 · P1 · REOPENED**，关联 [#3](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/3)：调用冻结和跨代检查已实装（McpProtocolHandler:195–205,554–574），不同游标交错、孤立续页等已测；217–219,407–425 分页归属仍未完整绑定续页发起时的链标识。补并发分页链游标歧义、迟到续页及保守不发布的测试，保持顺序分页与跨代保护。源码路径推演，未运行实际复现。
+- **CS-005 · P2 · OPEN**，关联 [#2](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/2)：EvidenceStore 已实现锁外快照与扫描预算（212–220,244–323）；ProtocolAndSecurityTest:808–824 在搜索完成后读取，不证明真实重叠。stdio 协议层仍需受控重叠验证，或明确串行契约、收窄并发承诺。不得重跑上游或误逐出证据。
+- **CS-006 · P2 · OPEN**，关联 [#4](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/4)：有界帧内存与完整超限帧子进程负例已加入。继续验证读取过程中有界确定结果及未决请求收尾，LF/CRLF 合法边界一致，两方向协议、诊断、取消和关闭的合成回归；无实际资源耗尽观察。
+
+#1–4 已逐条补充复验证据，均仍 OPEN。正式 Modern/外部交互客户端、固定竞品及真实 Agent 诊断仍未验，不能宣称发布已验收或安全完全通过。
