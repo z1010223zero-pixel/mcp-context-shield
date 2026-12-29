@@ -163,3 +163,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - 不等于产品发布验收：真实外部客户端接入、公平固定竞品/同预算与实际 Agent 诊断仍待验。
 
 本轮仅维护独立审计文档及既有 Issue。
+
+
+## 审核记录 014 · 2026-12-29 09:30（UTC+8）
+
+审核对象：[main@4413a4f](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/4413a4fc9e70e44f9e8fa0db405e3c9910d77878)，完整 SHA `4413a4fc9e70e44f9e8fa0db405e3c9910d77878`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，4个文档；基础保护与审计链核实。[精确 CI 52425083027/job162170466828](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52425083027/job/162170466828) exact checkout，Temurin21 32 core+1 SDK+18 subprocess+4 CLI+1 eval=56/56，零失败/跳过，package成功。CI artifact=0，未执行外部模型/客户端或本地重跑。
+
+- **Stage 1 · PARTIAL / 开发者报告已收到，尚非独立验收**：[STAGE1_VALIDATION_REPORT.md](https://github.com/z1010223zero-pixel/mcp-context-shield/blob/4413a4fc9e70e44f9e8fa0db405e3c9910d77878/docs/STAGE1_VALIDATION_REPORT.md) 标明实测基线4e401d82aca0777f65c72742395081bf268b7a81，与当前HEAD相差3个文档。具有实质价值的报告：固定真实竞品0.2.2、相同4096字节阈值及3200/6000字符预览，两种预算；10组合成样本；30次模型调用的三组10/10诊断结果与行号4/8、2/8、1/8；Classic OpenCode单案例多轮工具序列、Inspector Classic 以及外部脚本 Modern 探针。后者不是成熟外部 Modern 客户端。以上为作者实测报告，本轮只核对文档和固定CI，不能给出独立重跑结论。
+- **CS-008 · P2 · OPEN（外部评测可追溯及验收口径）**：报告第20–30行 RawTok 逐项相加为143,298而非143,398，Shield 7,012、竞品9,040/16,040可复算；第42–56行25.4%为 prompt 节省，prompt+completion 为13,703 vs 17,526（少21.8%），raw为229,767（少94.0%）。确定性检索生成的 Shield 输入包与竞品初始预览的30次模型调用是准备好证据的一次诊断，不能当作三组同预算自主 Agent 检索/优化比较；仅报告一项OpenCode自主多轮。补合成逐案例原始计数/打分与标记可核对的脱敏证据、固定制品哈希、版本、可复用驱动（无密钥）、各组一致的检索预算与全轮统计，明确离线估算、一次调用和实际 Agent 的区别；若保留现有方法，限定结论而不是泛化 Stage 1 CLOSED。没有独立执行凭证的公开报告不等于无效，不能宣称已复现。
+- 原 CS001–007范围维持 VERIFIED，#1–4 closed；本轮没有生产代码改动，不重开旧问题。不把研发自报阶段结论或 CI 绿灯当作公开发布批准。
+
+仅维护独立审计文档。
