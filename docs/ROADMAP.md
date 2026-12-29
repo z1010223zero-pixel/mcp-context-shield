@@ -13,7 +13,7 @@
 - [x] Modern (`2026-07-28`) real subprocess upstream test (`server/discover`, undiscovered tool safety, multi-page `tools/list`, virtual chunk read without upstream rerun, `input_required`)
 - [ ] Real client end-to-end receipt (OpenCode / Claude Code / MCP Inspector) logged separately from Mock/Unit runs
 - [ ] Pinned-version head-to-head benchmark against real `mcp_trunc_proxy` (do not claim superiority before running pinned binary)
-- [ ] Independent audit cycle on `dot-audit` branch (`DOT-REVIEW.md`) with all P0/P1 findings `VERIFIED`
+- [x] Independent audit cycle on `dot-audit` branch (`DOT-REVIEW.md`) with all P0/P1 findings `VERIFIED` (`CS-001`..`CS-007` all `VERIFIED` at Audit #013 `881d3a0f0a0da0495fc5ced6ef3e5780e2a5e6c2`, Issues `#1`–`#4` closed)
 
 ## Stage 2 — Deferred Expansion (Post-Validation Only)
 - [ ] Streamable HTTP transport with explicit resource-server auth boundaries (no blind Bearer Token passthrough)
