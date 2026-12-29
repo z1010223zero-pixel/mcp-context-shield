@@ -152,3 +152,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - CS001/002/004/005/006/007原范围维持 VERIFIED，#2/3/4 closed。真实外部客户端、固定公平竞品/同预算及实际 Agent 诊断仍未验收。
 
 本轮只维护独立审计文档和既有 Issue。
+
+
+## 审核记录 013 · 2026-12-29 08:30（UTC+8）
+
+审核对象：[main@bf2a75f](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/bf2a75f1eb433adfe28023c1331ab4520748df3d)，完整 SHA `bf2a75f1eb433adfe28023c1331ab4520748df3d`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，5文件；基础保护与审计链核实。[精确 CI 52410683022/job162121696168](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52410683022/job/162121696168) exact checkout，Temurin21 32 core+1 SDK+18 subprocess+4 CLI+1 eval=56/56，零失败/跳过，package成功。未本地重跑。
+
+- **CS-003 · VERIFIED（#1 原严格脱敏门槛）**：RedactionEngine:288–373,414–479,494–665 保留有界跨记录复合状态（深度32、65536字符），正常支持形状闭合才恢复普通证据。ProtocolAndSecurityTest:1970–2033 检查7种分块及状态；StdioSubprocessIntegrationTest:1310–1405 实际合成子进程持续 stderr/非正规 stdout 两出口保护、相邻安全诊断恢复、超长行与 MCP 响应保真；:1410–1499 三类超限/不确定输入明确保守抑制，不保证其自动恢复。六种复合表示及各所测出口前轮验收维持。[复验评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/1#issuecomment-8169202433) 已读回，并关闭 #1。非真实数据、任意输入或生产环境零泄露保证。
+- CS006/#4 先前11种分块、中间状态、多次状态变化和真实子进程恢复回归仍全绿，保持 closed。CS001/002/004/005/007 原限定 VERIFIED，#2/3 closed。四个已跟踪 Issue 均关闭。
+- 不等于产品发布验收：真实外部客户端接入、公平固定竞品/同预算与实际 Agent 诊断仍待验。
+
+本轮仅维护独立审计文档及既有 Issue。
