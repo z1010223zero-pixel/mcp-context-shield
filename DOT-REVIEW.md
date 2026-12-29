@@ -181,3 +181,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-009 · P2 · OPEN**：[ #5 stdio 关停接纳与终态](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5)，受控并发下冻结新接纳、保证已接纳请求在传输可写时恰一终态，不自动重试、无遗留。另补超长异常诊断行保护关闭读端的运维行为说明，不能断言正常短行导致退出。
 - **CS-010 · P2 · OPEN**：[ #6 在途请求关联和资源边界](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6)，定义双向独立关联、异常标识和容量满额处理，保留原分页链/正常并发、不遗留记录。未观察 OOM 或真实泄露。
 - #1–4 保持关闭；旧验收范围仍有效。CS008 作者提交新评测证据待独立复核；未运行新增并发用例或外部评测，不以作者 ready 标记当验收。
+
+## 审核记录 015 · 2026-12-29 10:30（UTC+8）
+
+审核对象：[main@63d0c54](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/63d0c5493d6c83057220e89c433bfce67446d066)，完整 SHA `63d0c5493d6c83057220e89c433bfce67446d066`；独立模型 GPT-6.2 Astra Ultra。相对上次完整4413a4f向前2、落后0，4文档/2评测脚本；基础保护及审计链核实。[精确 CI 52427638108/job162178974515](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52427638108/job/162178974515) exact checkout，Temurin21 32 core+4 CLI+1 SDK+18 subprocess+1 eval=56/56，0失败/跳过。CI不运行这两个新增外部评测驱动；未执行外部调用或本地仓库脚本。
+
+- **CS-008 · P2 · PARTIAL（报告口径及算数修正，驱动可复现仍阻断）**：报告明确区分作者运行的真实二进制估算、预制输入单次模型诊断、独立外部客户端单例；逐行 RawTok143298、Shield7012、竞品9040/16040，以及 prompt227915/15792/11783 可复算；总计229767/17526/13703与94.0%/21.8%节省一致。将旧自报当作可供审阅的作者证据，不等于独立执行。
+- [stage1_head_to_head.py:169–179](https://github.com/z1010223zero-pixel/mcp-context-shield/blob/63d0c5493d6c83057220e89c433bfce67446d066/eval/stage1_head_to_head.py#L169-L179) 启动实际 JAR 传入的两个配置参数不属于 [ShieldStdioMain.java:39–53](https://github.com/z1010223zero-pixel/mcp-context-shield/blob/63d0c5493d6c83057220e89c433bfce67446d066/shield-stdio/src/main/java/io/github/mcpshield/stdio/ShieldStdioMain.java#L39-L53) 支持入口；根据源码会因未知参数退出，而非完成握手。驱动要求外部 fixture JSON 与 upstream server，仓内尚缺同一数据导出/配套入口。补真实 CLI 使用标准配置、固定合成夹具/上游生成器、版本哈希、无需外部 API 的握手/调用冒烟、带超时与结束检查、可回放结果与错误检测。这不证明作者此前运行未发生。
+- [stage1_llm_eval.py:103–145](https://github.com/z1010223zero-pixel/mcp-context-shield/blob/63d0c5493d6c83057220e89c433bfce67446d066/eval/stage1_llm_eval.py#L103-L145) 给模型的案例标识含诊断含义，且产出的汇总没有根因正确性评分；报告10/10是作者结论，不能由该脚本独立证明盲测。改无意义 ID、truth/评分与模型输入分离，明确正确性标准、去敏逐例模型输出评分和实际计量；无需在 CI 调用付费模型。报告已诚实注明预组包非同等自治检索。p95、全轮统一预算/双方相同机会、无孤儿进程实际回执及成熟第三方 Modern 客户端仍未闭合；Stage1 不作独立发布批准。
+- #1–4、CS001–007维持原限定 VERIFIED；#5/6、CS009/010今日新登记，Java运行代码未变，仍 OPEN；不重开旧问题、不重复建立新 Issue。
+
+本轮仅维护独立审计文档。
