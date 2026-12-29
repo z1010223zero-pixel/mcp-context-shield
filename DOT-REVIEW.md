@@ -174,3 +174,10 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - 原 CS001–007范围维持 VERIFIED，#1–4 closed；本轮没有生产代码改动，不重开旧问题。不把研发自报阶段结论或 CI 绿灯当作公开发布批准。
 
 仅维护独立审计文档。
+
+## 外部意见独立复核 · 2026-12-29（UTC+8）
+
+本次针对外部意见的单点源码核验：main `63d0c5493d6c83057220e89c433bfce67446d066`，[精确 CI](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52427638108) 成功；不是该 SHA 的完整产品审计。
+- **CS-009 · P2 · OPEN**：[ #5 stdio 关停接纳与终态](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5)，受控并发下冻结新接纳、保证已接纳请求在传输可写时恰一终态，不自动重试、无遗留。另补超长异常诊断行保护关闭读端的运维行为说明，不能断言正常短行导致退出。
+- **CS-010 · P2 · OPEN**：[ #6 在途请求关联和资源边界](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6)，定义双向独立关联、异常标识和容量满额处理，保留原分页链/正常并发、不遗留记录。未观察 OOM 或真实泄露。
+- #1–4 保持关闭；旧验收范围仍有效。CS008 作者提交新评测证据待独立复核；未运行新增并发用例或外部评测，不以作者 ready 标记当验收。
