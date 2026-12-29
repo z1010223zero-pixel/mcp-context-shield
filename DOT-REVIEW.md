@@ -214,3 +214,13 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - #1–4、CS001–007维持原限定 VERIFIED。未新建其他Issue、不批准发布或扩张阶段。
 
 本轮仅维护独立审计文档及授权Issue。
+
+## 审核记录 018 · 2026-12-29 14:30（UTC+8）
+
+审核对象：[main@b4d604d](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/b4d604d08b5b2f6ddc0df5c51aaa0fea89e8c98b)，完整 SHA `b4d604d08b5b2f6ddc0df5c51aaa0fea89e8c98b`；独立模型 GPT-6.2 Astra Ultra。相对上轮向前2、落后0，5文件；基础保护及审计链一致。[精确 CI 52458632097/job162281864318](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52458632097/job/162281864318) Temurin21，core35+stdio26+eval1=62/62、零跳过。Python smoke/self-test 10样本、Shield估算10725、召回10/10、合成标记0、p95 174.63ms、进程组clean、0 API。未独立运行代码，不把离线召回当模型准确率。
+
+- **CS-009 · PARTIAL / [#5](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5) OPEN**：IntegrationTest:1668–1715 真实PID就绪与存活、脚本错误修复，1717–1746新增持续写入，1749–1786独立触发/异常/子进程终止/ID1恰一次终态均改善。尚缺确定写入实际堵塞的断言：达下限等待的超时未检查、feeder异常吞掉与未完成标志并非充分证据；:1752–1762截止后先关闭客户端才判断退出，清理可能混入被测路径。要求触发前明确写入进入未返回、稳定背压及异常显式失败，触发后在任何清理前断言原因/限时退出及终态，清理finally。[补充评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5#issuecomment-8176783208)回读。非实际观测挂起。
+- **CS-008 · PARTIAL**：llm_eval:91–148 将预期类别、行号、合成标记、三臂数据纳入摘要，:277–292旧摘要变异负例；:151–217闭集类别及全关键词，:313–340错类/泛词与主动脱敏，实质改善。摘要仍需外部独立冻结参考而非输入自证；正确类别并含关键词但诊断归错因或否认仍可能误评分，verdict非空不足；行准确性独立计。补固定独立基准、明确 verdict 与诊断一致性负对照、实际新盲测、同等检索预算与成熟第三方Modern。现CI仅离线评测。
+- #1–4/6、CS001–007/010维持原限定VERIFIED，不重开已有结案。无新Issue、无发布批准。
+
+本轮仅维护独立审计文档及授权Issue。
