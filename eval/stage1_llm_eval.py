@@ -139,6 +139,11 @@ def validate_h2h_manifest(h2h: Any) -> list[dict[str, Any]]:
     declared_ds = str(h2h.get("dataset_sha256", ""))
     if not declared_ds or declared_ds != recomputed_ds:
         raise ValueError(f"dataset_sha256 mismatch: declared={declared_ds}, recomputed={recomputed_ds}")
+    ref_path = Path(__file__).resolve().parent / "canonical_dataset_sha256.json"
+    frozen_ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    expected_frozen = str(frozen_ref.get("dataset_sha256", ""))
+    if not expected_frozen or recomputed_ds != expected_frozen:
+        raise ValueError(f"dataset_sha256 does not match frozen canonical reference: got={recomputed_ds}, expected={expected_frozen}")
 
     recomputed_arms = compute_arms_sha256(cases)
     declared_arms = str(h2h.get("arms_sha256", ""))
@@ -195,21 +200,38 @@ def score_prediction(parsed: Any, ground_truth: dict[str, Any]) -> dict[str, Any
     verdict = str(ground_truth.get("expected_verdict", "")).strip()
     category_match = (raw_cat == expected_cat)
 
+    denial_phrases = (
+        "no root cause",
+        "insufficient evidence",
+        "cannot determine",
+        "not caused by",
+        "unlikely to be",
+        "ruled out",
+        "no fault",
+        "not the cause",
+        "no actionable failure",
+    )
     if is_neg:
         diagnostic_pass = (raw_insuff is True) and category_match and (raw_line == 0)
         line_accurate = False
+        contradiction_detected = False
+        strict_full_pass = diagnostic_pass
     else:
         if not keywords or not verdict:
             raise ValueError(f"Positive case {cid} missing expected_keywords/expected_verdict")
         cause_lower = raw_cause.lower()
         all_keywords_hit = all(kw.lower() in cause_lower for kw in keywords)
-        diagnostic_pass = (raw_insuff is False) and category_match and all_keywords_hit
+        contradiction_detected = any(phrase in cause_lower for phrase in denial_phrases)
+        diagnostic_pass = (raw_insuff is False) and category_match and all_keywords_hit and (not contradiction_detected)
         line_accurate = abs(raw_line - exp_line) <= 2
+        strict_full_pass = diagnostic_pass and line_accurate
 
     return {
         "schema_valid": True,
         "diagnostic_pass": diagnostic_pass,
+        "strict_full_pass": strict_full_pass,
         "category_match": category_match,
+        "contradiction_detected": contradiction_detected,
         "line_accurate_pm2": line_accurate,
         "insufficient_evidence": raw_insuff,
         "fault_category": raw_cat,
@@ -323,6 +345,40 @@ def run_self_test(h2h: dict[str, Any]) -> None:
     )
     assert wrong_cause["schema_valid"] and not wrong_cause["diagnostic_pass"], "Right fault_category with generic root_cause must fail"
 
+    # 4b. Self-consistent tampered JSON (both cases AND dataset_sha256 rewritten) MUST fail against frozen canonical reference
+    self_consistent_tamper = copy.deepcopy(h2h)
+    self_consistent_tamper["cases"][0]["expected_line"] = 999999
+    self_consistent_tamper["dataset_sha256"] = compute_dataset_sha256(self_consistent_tamper["cases"])
+    try:
+        validate_h2h_manifest(self_consistent_tamper)
+        raise AssertionError("Self-consistent tampered JSON must be rejected against frozen canonical_dataset_sha256.json")
+    except ValueError:
+        pass
+
+    # 4c. Contradiction/denial negative control: right category + right keywords BUT denies root cause MUST FAIL
+    denial_cause = score_prediction(
+        {
+            "insufficient_evidence": False,
+            "fault_category": exp_cat,
+            "root_cause": f"Not caused by {full_kw_cause}; insufficient evidence to blame it.",
+            "evidence_line": sample_pos["expected_line"],
+        },
+        sample_pos,
+    )
+    assert denial_cause["schema_valid"] and denial_cause["contradiction_detected"] and not denial_cause["diagnostic_pass"], "Denial/contradiction wrapping keywords must fail"
+
+    # 4d. Line-accuracy isolation: right diagnosis with wrong line must fail strict_full_pass
+    wrong_line = score_prediction(
+        {
+            "insufficient_evidence": False,
+            "fault_category": exp_cat,
+            "root_cause": full_kw_cause + " :: " + sample_pos["expected_verdict"],
+            "evidence_line": sample_pos["expected_line"] + 50,
+        },
+        sample_pos,
+    )
+    assert wrong_line["diagnostic_pass"] and not wrong_line["line_accurate_pm2"] and not wrong_line["strict_full_pass"], "Wrong line must fail strict_full_pass"
+
     # 5. Active secret redaction (not just truncation) in public output
     secret_bearing_case = next(c for c in cases if c.get("synthetic_secrets"))
     leaked_secret = secret_bearing_case["synthetic_secrets"][0]
@@ -363,7 +419,7 @@ def run_self_test(h2h: dict[str, Any]) -> None:
             bad = score_prediction({"insufficient_evidence": True, "fault_category": "insufficient_evidence", "root_cause": "", "evidence_line": 0}, case)
             assert good["schema_valid"] and good["diagnostic_pass"] and good["line_accurate_pm2"] and not bad["diagnostic_pass"]
 
-    print("SELF_TEST_OK: verified full dataset_sha256 + arms_sha256 tamper detection, blind-ID isolation, closed fault_category taxonomy, and active secret redaction (0 API calls)")
+    print("SELF_TEST_OK: verified frozen canonical_dataset_sha256 + arms_sha256 tamper detection, blind-ID isolation, closed taxonomy, denial/contradiction & line-accuracy negative controls, and active secret redaction (0 API calls)")
 
 
 def main() -> None:
@@ -430,6 +486,7 @@ def main() -> None:
             "schema_valid_count": sum(1 for r in arm_rows if r["schema_valid"]),
             "category_match_count": sum(1 for r in arm_rows if r["category_match"]),
             "diagnostic_accuracy_passed": sum(1 for r in arm_rows if r["diagnostic_pass"]),
+            "strict_full_pass_count": sum(1 for r in arm_rows if r.get("strict_full_pass")),
             "diagnostic_accuracy_total": len(arm_rows),
             "line_accuracy_pm2_positive": sum(1 for r in arm_rows if r["line_accurate_pm2"]),
             "billed_prompt_tokens": sum(r["prompt_tokens"] for r in arm_rows),

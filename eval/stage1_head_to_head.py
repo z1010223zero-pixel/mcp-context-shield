@@ -125,6 +125,11 @@ def validate_canonical_dataset(raw_doc: Any) -> tuple[list[dict[str, Any]], str]
     declared = str(raw_doc.get("dataset_sha256", ""))
     if not declared or declared != recomputed:
         raise ValueError(f"dataset_sha256 mismatch: declared={declared}, recomputed={recomputed}")
+    ref_path = Path(__file__).resolve().parent / "canonical_dataset_sha256.json"
+    frozen_ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    expected_frozen = str(frozen_ref.get("dataset_sha256", ""))
+    if not expected_frozen or recomputed != expected_frozen:
+        raise ValueError(f"dataset_sha256 does not match frozen canonical reference: got={recomputed}, expected={expected_frozen}")
     return cases, recomputed
 
 

@@ -1,0 +1,28 @@
+{
+  "dataset_sha256": "baa91431290419250c6972efdb007f52fb1b64eb34a8992c0892cc04b7539440",
+  "case_count": 10,
+  "case_ids": [
+    "case1_midlog_caused_by",
+    "case2_oom_multiline_pem",
+    "case3_gc_blocked_threads",
+    "case4_async_pool_timeout",
+    "case5_negative_insufficient_evidence",
+    "case6_hikaricp_pool_exhaustion",
+    "case7_spring_startup_circular_bean",
+    "case8_java_level_deadlock",
+    "case9_kafka_poison_pill_unclosed_pem",
+    "case10_negative_truncated_noise_only"
+  ],
+  "blind_ids": [
+    "sample_01",
+    "sample_02",
+    "sample_03",
+    "sample_04",
+    "sample_05",
+    "sample_06",
+    "sample_07",
+    "sample_08",
+    "sample_09",
+    "sample_10"
+  ]
+}
