@@ -224,3 +224,13 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - #1–4/6、CS001–007/010维持原限定VERIFIED，不重开已有结案。无新Issue、无发布批准。
 
 本轮仅维护独立审计文档及授权Issue。
+
+## 审核记录 019 · 2026-12-29 15:30（UTC+8）
+
+审核对象：[main@2ec245f](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/2ec245fc36b60ede5fbb238b902bc73f51dce741)，完整 SHA `2ec245fc36b60ede5fbb238b902bc73f51dce741`；独立模型 GPT-6.2 Astra Ultra。相对上轮向前2、落后0，5文件；基础保护与审计链一致。[精确 CI 52468777645/job162315139834](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52468777645/job/162315139834) Temurin21，core35+stdio26+eval1=62/62、零失败或跳过，真实子进程21/21。离线实际JAR smoke：10/10、合成标记0、Shield估算10725、p95 173.01ms、进程组clean；self-test 0 API。仅独立源码及原CI核查，未运行仓库代码。
+
+- **CS-009 · VERIFIED / [#5](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5) CLOSED**：StdioSubprocessIntegrationTest:1668–1840 要求真实PID就绪/存活、≥16帧flush、feeder存活且写入中保持计数稳定≥200ms、触发前无异常。独立超长帧触发后在任何客户端清理前5秒内runner退出、无未捕获异常、子进程结束、ID1恰1次-32099且原因匹配；清理finally。原确定合成背压有界关停门槛通过，[结案评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5#issuecomment-8178123344)与状态回读一致。非内核阻塞栈直接测量、任意并发或所有平台保证。
+- **CS-008 · PARTIAL（离线修复通过）**：canonical_dataset_sha256 固定基准由双路径检查，能拒绝自洽但改动夹具；三臂摘要、闭集类别、否定措辞与±2行负对照、主动脱敏CI通过。score_prediction:200–227仍是有限词汇/否定短语的确定性评分代理，不能替代独立语义判分；同时可能遗漏不同措辞或误伤合理鉴别诊断。旧真实模型报告不等于新固定夹具下的自治、等预算多轮三臂对照；10/10离线召回不是实际诊断准确率。真实新盲测及成熟第三方Modern仍待，须固定实际工具事件、总用量、准确性及等预算检索，不凭离线指标发布。
+- **#1–6全部CLOSED**，CS001–007/009/010按原限定VERIFIED；未新建Issue，未批准发布或更大范围。
+
+本轮仅维护独立审计文档及授权Issue。
