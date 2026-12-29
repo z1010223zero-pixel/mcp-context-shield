@@ -192,3 +192,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - #1–4、CS001–007维持原限定 VERIFIED；#5/6、CS009/010今日新登记，Java运行代码未变，仍 OPEN；不重开旧问题、不重复建立新 Issue。
 
 本轮仅维护独立审计文档。
+
+## 审核记录 016 · 2026-12-29 11:31（UTC+8）
+
+审核对象：[main@ba0a8c5](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/ba0a8c5a2960893ed6ef606803e5c7563f54a5e8)，完整 SHA `ba0a8c5a2960893ed6ef606803e5c7563f54a5e8`；独立模型 GPT-6.2 Astra Ultra。向前2、落后0，13文件；可信审计链与基础保护核实。[CI 52435893077/job162206760242](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52435893077/job/162206760242) exact checkout，JDK21 34 core+24 stdio（1 SDK、19集成、4 CLI）+1 eval=59/59，零失败/跳过。CI只运行 Maven/打包，未运行新增 Python smoke/self-test；未独立执行仓库或付费模型。
+
+- **CS-009 · PARTIAL / [#5](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5) OPEN**：Handler统一 lifecycleLock freeze/drain、runner虚拟接纳冻结、真实子进程崩溃测试有改善；README补诊断超长行 cap 说明。StdioSubprocessIntegrationTest:1540–1580 校验 ids1–4，晚到id5可能未被接纳；仍须覆盖已接纳本地任务在关停时的准确结果语义（runner:496–500 使用不适合已接纳的错误描述）和前置写/关流在上游存活但不消费时的有界结束（:447–450,479–483）。源码推演非观察卡死；[补充评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5#issuecomment-8173057407)。
+- **CS-010 · PARTIAL / [#6](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6) OPEN**：普通上游客户端请求验证、容量、分页、移除不必要的反向表，ProtocolAndSecurityTest:2037–2126 回归通过；但 runner:397–443与Handler:339–345,395–405 两类同方向在途接纳约束仍需一致，补两种接纳顺序的异常重复ID负例、原关联和合法反向同ID不受影响。[补充评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6#issuecomment-8173058123)。未观察真实泄露/耗尽。
+- **CS-008 · PARTIAL**：已改标准CLI配置、fixture导出器/合成服务、盲ID、分离评分及离线驱动。作者报告 smoke/self-test有价值，旧30调用表明确未使用新盲测重跑。仍需离线可重复回执且 CI 运行，head_to_head:287,313–352 / llm_eval:123–148 缺唯一十样本及固定预期清单校验，空数据可能产生0/0假绿；llm_eval:48–67 的 bool 强转换与任一关键词命中（通用词可跨不同根因）无法独立证明正确诊断，expected_verdict未用于评分。补严格类型/判分、错误根因负对照、固定完整数据和结果、校验数据哈希与无敏感输出、实际子孙进程终态。p95、对手与Shield同等预算多轮检索、成熟第三方Modern仍待；单次预制材料报告不等于公平自治评测/发布批准。
+- #1–4、CS001–007维持原限定 VERIFIED，不重开旧范围；无新建其他Issue。
+
+本轮仅维护独立审计文档和授权Issue。
