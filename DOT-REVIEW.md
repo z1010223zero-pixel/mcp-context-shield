@@ -203,3 +203,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - #1–4、CS001–007维持原限定 VERIFIED，不重开旧范围；无新建其他Issue。
 
 本轮仅维护独立审计文档和授权Issue。
+
+## 审核记录 017 · 2026-12-29 13:30（UTC+8）
+
+审核对象：[main@a644d1e](https://github.com/z1010223zero-pixel/mcp-context-shield/commit/a644d1e7fef294f07032b4f490455e433e430a52)，完整 SHA `a644d1e7fef294f07032b4f490455e433e430a52`；独立模型 GPT-6.2 Astra Ultra。相对上轮向前2、落后0，8文件；基础保护和审计链一致。[精确 CI 52453109523/job162263735597](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/52453109523/job/162263735597) Temurin21，core35+stdio26+eval1=62/62，零失败/跳过。新增Python编译、固定10样本导出、离线smoke及self-test成功（0模型API调用）；估算raw143298、Shield10725、召回10/10、合成标记0、平均114.28ms/p95 291.67ms、进程组clean。非外部模型盲测计费或代理单次开销。独立源码与CI核查，未运行仓库代码。
+
+- **CS-009 · PARTIAL / [#5](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5) OPEN**：Runner:459–488,500–521 异步关流及已接纳任务的不确定终态；IntegrationTest:1584–1664 门闩和单终态对照有效。:1668–1699 不消费上游用例仍缺可靠证明，生成脚本换行转义可能使子进程提前退出；单小请求不能形成确定背压，吞异常且只断言线程退出。补子进程存活/就绪、写入已阻塞、独立关停触发、准确终态与进程退出期限，排除脚本提前失败。[补充评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/5#issuecomment-8175509480)回读。未实际观察挂起。
+- **CS-010 · VERIFIED / [#6](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6) CLOSED**：Handler:316–343,418–456统一接纳、ID与容量；ProtocolAndSecurityTest:2165–2239 两类先后、共享容量2、反方向同ID、复用恢复控制；Runner:397–439 主stdio释放。原范围达到验收，[结案评论](https://github.com/z1010223zero-pixel/mcp-context-shield/issues/6#issuecomment-8175508952)及状态回读一致。非任意并发/恶意输入通用保证。
+- **CS-008 · PARTIAL**：CI首次实际执行离线烟测和严格类型/固定10样本/错误根因离线负对照；head_to_head:66–102、llm_eval:59–79 当前摘要仅绑定ID和原始内容，需将独立固定预期/标签/行号/各对照输入一并绑定；llm_eval:113–128 verdict仅非空、全关键词仍非独立根因评分，:110,136 模型文本截断不等于脱敏。需独立答案判据及错误归因负例，审查可公开输出，公平同等检索预算与成熟第三方Modern客户端验证。旧30调用不等于新盲测实跑，离线召回10/10不等于诊断准确率。
+- #1–4、CS001–007维持原限定 VERIFIED。未新建其他Issue、不批准发布或扩张阶段。
+
+本轮仅维护独立审计文档及授权Issue。
