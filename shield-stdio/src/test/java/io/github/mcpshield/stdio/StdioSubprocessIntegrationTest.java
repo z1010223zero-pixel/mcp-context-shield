@@ -1580,4 +1580,122 @@ class StdioSubprocessIntegrationTest {
             assertEquals(-32099, lastResp.get(5).path("error").path("code").asInt(), outText);
         }
     }
+
+    @Test
+    void cs009AcceptedVirtualToolAbortedSemanticsDistinctFromLatePostFreezeRejection() throws Exception {
+        String upPy = String.join("\n",
+                "import sys, json",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid = msg.get('id')",
+                "    m = msg.get('method')",
+                "    if m == 'initialize':",
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-11-25','capabilities':{}}}), flush=True)",
+                "    elif m == 'ping' and mid == 99:",
+                "        sys.exit(7)"
+        );
+
+        java.util.concurrent.CountDownLatch vtoolEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch blockVtoolForever = new java.util.concurrent.CountDownLatch(1);
+
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(),
+                List.of("python3", "-u", "-c", upPy),
+                200L, 200L, 4096, 512,
+                io.github.mcpshield.core.EvidenceStore.DEFAULT_SEARCH_STEP_BUDGET,
+                io.github.mcpshield.core.EvidenceStore.DEFAULT_SEARCH_TIMEOUT_MS,
+                2,
+                dispatch -> {
+                    if (dispatch.idNode().asInt() == 10) {
+                        vtoolEntered.countDown();
+                        try {
+                            blockVtoolForever.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+        );
+
+        java.io.PipedOutputStream clientWriteEnd = new java.io.PipedOutputStream();
+        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(clientWriteEnd);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            }
+        });
+
+        try (java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(clientWriteEnd, StandardCharsets.UTF_8))) {
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n");
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"ev_missing\"}}}\n");
+            w.flush();
+            assertTrue(vtoolEntered.await(3, java.util.concurrent.TimeUnit.SECONDS), "Accepted virtual tool did not start");
+            // Trigger upstream crash while accepted virtual tool id=10 is still in-flight
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{}}\n");
+            w.flush();
+            Thread.sleep(600);
+        }
+
+        proxyThread.join(5_000L);
+        blockVtoolForever.countDown();
+        assertFalse(proxyThread.isAlive(), "Proxy must finish within bounded shutdown time");
+
+        String outText = clientOut.toString(StandardCharsets.UTF_8);
+        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+        int count10 = 0;
+        String msg10 = "";
+        int code10 = 0;
+        for (String line : outText.split("\\R")) {
+            if (line.isBlank()) continue;
+            var node = om.readTree(line);
+            if (node.has("id") && node.get("id").isInt() && node.get("id").asInt() == 10) {
+                count10++;
+                code10 = node.path("error").path("code").asInt();
+                msg10 = node.path("error").path("message").asText();
+            }
+        }
+        assertEquals(1, count10, "Accepted virtual tool id=10 must receive exact-once terminal error: " + outText);
+        assertEquals(-32099, code10, outText);
+        assertTrue(msg10.contains("outcome is unknown"), "Must report unknown outcome, not 'was not accepted': " + msg10);
+        assertFalse(msg10.contains("was not accepted"), "Already-accepted task must NOT say 'was not accepted': " + msg10);
+    }
+
+    @Test
+    void cs009AliveNonConsumingUpstreamBoundedShutdownNeverBlocksOnStdinClose() throws Exception {
+        // Upstream stays alive and NEVER reads stdin; emits an oversized stdout frame to trigger shutdown
+        String upPy = String.join("\n",
+                "import sys, time",
+                "sys.stdout.write('X' * 5000 + '\n')",
+                "sys.stdout.flush()",
+                "time.sleep(30)"
+        );
+
+        java.io.PipedOutputStream clientWriteEnd = new java.io.PipedOutputStream();
+        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(clientWriteEnd);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        long startMs = System.currentTimeMillis();
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", upPy), 250L, 250L, 512, 256);
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            }
+        });
+
+        // Write a request while upstream ignores stdin
+        try (java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(clientWriteEnd, StandardCharsets.UTF_8))) {
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n");
+            w.flush();
+            proxyThread.join(4_000L);
+        }
+
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        assertFalse(proxyThread.isAlive(), "Proxy must terminate within bounded time even when upstream ignores stdin (elapsed=" + elapsedMs + "ms)");
+    }
 }

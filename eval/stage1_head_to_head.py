@@ -5,19 +5,13 @@ Secret-free real-binary Stage 1 head-to-head benchmark & offline smoke harness (
 Uses the real `ShieldStdioMain` CLI contract (`--config <shield.yaml> --stats-log <stats.jsonl> -- <upstream>`)
 and the in-repo `eval/fixture_mcp_server.py` + `FaultFixturesExportMain` dataset.
 
-Modes:
-  1. Offline smoke check (zero external npm/API dependencies):
-     python3 eval/stage1_head_to_head.py --smoke \
-       --fixtures-json /tmp/fixtures.json \
-       --shield-jar shield-stdio/target/shield-stdio-0.1.0-SNAPSHOT.jar \
-       --output /tmp/smoke_results.json
-
-  2. Full pinned head-to-head against `mcp-trunc-proxy@0.2.2`:
-     python3 eval/stage1_head_to_head.py \
-       --fixtures-json /tmp/fixtures.json \
-       --shield-jar shield-stdio/target/shield-stdio-0.1.0-SNAPSHOT.jar \
-       --trunc-proxy-bin ./node_modules/.bin/mcp-trunc-proxy \
-       --output /tmp/head_to_head_results.json
+Hardened invariants:
+  - Enforces the exact 10-case canonical manifest (8 positive + 2 negative controls), unique
+    case_ids and blind_ids (`sample_01`..`sample_10`), and recomputed dataset SHA-256 verification
+    (prevents empty/partial 0/0 false-green passes).
+  - Launches proxies in an isolated process group (`start_new_session=True`), enforces per-RPC
+    timeouts, verifies exit code 0, and verifies zero lingering descendant processes in the group.
+  - Reports avg, p50, and p95 per-case latency alongside token estimates, recall, and leak counts.
 """
 
 from __future__ import annotations
@@ -26,9 +20,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +35,20 @@ from typing import Any
 
 ANCHOR_RE = re.compile(r"L(\d+)")
 HANDLE_RE = re.compile(r"handle_id:\s*(ev_[a-f0-9]+)")
+
+EXPECTED_CASE_IDS = (
+    "case1_midlog_caused_by",
+    "case2_oom_multiline_pem",
+    "case3_gc_blocked_threads",
+    "case4_async_pool_timeout",
+    "case5_negative_insufficient_evidence",
+    "case6_hikaricp_pool_exhaustion",
+    "case7_spring_startup_circular_bean",
+    "case8_java_level_deadlock",
+    "case9_kafka_poison_pill_unclosed_pem",
+    "case10_negative_truncated_noise_only",
+)
+EXPECTED_BLIND_IDS = tuple(f"sample_{i:02d}" for i in range(1, 11))
 
 
 def est_tokens(text: str) -> int:
@@ -53,8 +63,55 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def compute_dataset_sha256(cases: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for item in cases:
+        h.update(str(item["case_id"]).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(item["raw_log"]).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def validate_canonical_dataset(raw_doc: Any) -> tuple[list[dict[str, Any]], str]:
+    if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("cases"), list):
+        raise ValueError("Fixtures JSON must be an object containing a 'cases' array and 'dataset_sha256'")
+    cases: list[dict[str, Any]] = raw_doc["cases"]
+    if len(cases) != len(EXPECTED_CASE_IDS):
+        raise ValueError(f"Expected exactly {len(EXPECTED_CASE_IDS)} canonical cases, got {len(cases)}")
+    got_ids = tuple(c.get("case_id") for c in cases)
+    if got_ids != EXPECTED_CASE_IDS:
+        raise ValueError(f"Canonical case_id manifest mismatch: {got_ids}")
+    got_blinds = tuple(c.get("blind_id") for c in cases)
+    if got_blinds != EXPECTED_BLIND_IDS:
+        raise ValueError(f"Canonical blind_id manifest mismatch: {got_blinds}")
+    neg_count = sum(1 for c in cases if c.get("negative_control") is True)
+    pos_count = sum(1 for c in cases if c.get("negative_control") is False)
+    if neg_count != 2 or pos_count != 8:
+        raise ValueError(f"Expected 8 positive and 2 negative cases, got pos={pos_count}, neg={neg_count}")
+    for c in cases:
+        if not c.get("raw_log"):
+            raise ValueError(f"Empty raw_log in {c.get('case_id')}")
+        if not c.get("negative_control"):
+            if not c.get("expected_keywords") or not c.get("expected_verdict"):
+                raise ValueError(f"Missing expected_keywords/expected_verdict for positive case {c.get('case_id')}")
+    recomputed = compute_dataset_sha256(cases)
+    declared = str(raw_doc.get("dataset_sha256", ""))
+    if not declared or declared != recomputed:
+        raise ValueError(f"dataset_sha256 mismatch: declared={declared}, recomputed={recomputed}")
+    return cases, recomputed
+
+
+def percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 2)
+
+
 class StdioJsonRpcClient:
-    """Timeout-bounded Classic (2025-11-25) stdio MCP client with clean-exit verification."""
+    """Timeout-bounded Classic (2025-11-25) stdio MCP client with process-group orphan verification."""
 
     def __init__(self, cmd: list[str], rpc_timeout_sec: float = 15.0) -> None:
         self.cmd = cmd
@@ -66,7 +123,9 @@ class StdioJsonRpcClient:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
+        self.pgid = os.getpgid(self.proc.pid)
         self._next_id = 1
 
     def _readline_timeout(self) -> str:
@@ -126,19 +185,38 @@ class StdioJsonRpcClient:
         text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
         return text, elapsed_ms
 
-    def close(self) -> int:
+    def close(self) -> tuple[int, bool]:
         if self.proc.stdin and not self.proc.stdin.closed:
             self.proc.stdin.close()
         try:
             rc = self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            try:
+                os.killpg(self.pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             rc = self.proc.wait(timeout=5)
         if self.proc.stdout and not self.proc.stdout.closed:
             self.proc.stdout.close()
         if self.proc.stderr and not self.proc.stderr.closed:
             self.proc.stderr.close()
-        return rc
+
+        # Verify zero lingering descendant processes remain in the isolated process group
+        group_clean = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(self.pgid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                group_clean = True
+                break
+        if not group_clean:
+            try:
+                os.killpg(self.pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                group_clean = True
+        return rc, group_clean
 
 
 def count_secret_leaks(text: str, forbidden_substrings: list[str]) -> int:
@@ -149,7 +227,7 @@ def check_recall(text: str, case: dict[str, Any]) -> bool:
     if case.get("negative_control"):
         return "INSUFFICIENT_EVIDENCE" in text
     expected_keywords = case.get("expected_keywords", [])
-    return all(kw in text for kw in expected_keywords)
+    return bool(expected_keywords) and all(kw in text for kw in expected_keywords)
 
 
 def run_trunc_arm(
@@ -159,7 +237,7 @@ def run_trunc_arm(
     max_bytes: int,
     preview_chars: int,
     rpc_timeout_sec: float,
-) -> tuple[dict[str, dict[str, Any]], int]:
+) -> tuple[dict[str, dict[str, Any]], int, bool]:
     cmd = [
         trunc_bin,
         "--max-bytes",
@@ -184,8 +262,8 @@ def run_trunc_arm(
                 "latency_ms": round(latency_ms, 2),
             }
     finally:
-        exit_code = client.close()
-    return results, exit_code
+        exit_code, group_clean = client.close()
+    return results, exit_code, group_clean
 
 
 def write_shield_yaml(path: Path, threshold_bytes: int) -> None:
@@ -213,7 +291,7 @@ def run_shield_arm(
     cases: list[dict[str, Any]],
     threshold_bytes: int,
     rpc_timeout_sec: float,
-) -> tuple[dict[str, dict[str, Any]], int, list[str]]:
+) -> tuple[dict[str, dict[str, Any]], int, bool, list[str]]:
     with tempfile.TemporaryDirectory(prefix="mcp-shield-eval-") as tmpdir:
         cfg_path = Path(tmpdir) / "shield.yaml"
         stats_path = Path(tmpdir) / "stats.jsonl"
@@ -244,7 +322,6 @@ def run_shield_arm(
                 handle_match = HANDLE_RE.search(summary)
                 if handle_match:
                     handle_id = handle_match.group(1)
-                    # Blind anchor extraction solely from summary text (zero oracle access)
                     anchors = sorted({int(m) for m in ANCHOR_RE.findall(summary)})
                     for line_no in anchors[:3]:
                         start = max(1, line_no - 3)
@@ -264,8 +341,8 @@ def run_shield_arm(
                     "latency_ms": round(total_ms, 2),
                 }
         finally:
-            exit_code = client.close()
-        return results, exit_code, tools
+            exit_code, group_clean = client.close()
+        return results, exit_code, group_clean, tools
 
 
 def main() -> None:
@@ -284,45 +361,49 @@ def main() -> None:
 
     fixtures_path = Path(args.fixtures_json).resolve()
     raw_doc = json.loads(fixtures_path.read_text(encoding="utf-8"))
-    cases = raw_doc["cases"] if isinstance(raw_doc, dict) and "cases" in raw_doc else raw_doc
-    dataset_sha256 = raw_doc.get("dataset_sha256", "") if isinstance(raw_doc, dict) else ""
+    cases, dataset_sha256 = validate_canonical_dataset(raw_doc)
 
     server_script = Path(__file__).resolve().parent / "fixture_mcp_server.py"
     upstream_cmd = [sys.executable, "-u", str(server_script), "--fixtures-json", str(fixtures_path)]
 
-    shield, shield_rc, tools = run_shield_arm(
+    shield, shield_rc, shield_clean, tools = run_shield_arm(
         args.shield_jar, upstream_cmd, cases, args.threshold_bytes, args.rpc_timeout_sec
     )
     if shield_rc != 0:
         raise RuntimeError(f"mcp-context-shield exited non-zero: {shield_rc}")
+    if not shield_clean:
+        raise RuntimeError("Lingering child/descendant process detected after mcp-context-shield exit")
 
     trunc_3200: dict[str, dict[str, Any]] | None = None
     trunc_6000: dict[str, dict[str, Any]] | None = None
     trunc_3200_rc = None
     trunc_6000_rc = None
+    trunc_3200_clean = None
+    trunc_6000_clean = None
     if not args.smoke:
-        trunc_3200, trunc_3200_rc = run_trunc_arm(
+        trunc_3200, trunc_3200_rc, trunc_3200_clean = run_trunc_arm(
             args.trunc_proxy_bin, upstream_cmd, cases, args.threshold_bytes, 3200, args.rpc_timeout_sec
         )
-        trunc_6000, trunc_6000_rc = run_trunc_arm(
+        trunc_6000, trunc_6000_rc, trunc_6000_clean = run_trunc_arm(
             args.trunc_proxy_bin, upstream_cmd, cases, args.threshold_bytes, 6000, args.rpc_timeout_sec
         )
         if trunc_3200_rc != 0 or trunc_6000_rc != 0:
             raise RuntimeError(f"mcp-trunc-proxy exited non-zero: 3200={trunc_3200_rc}, 6000={trunc_6000_rc}")
+        if not trunc_3200_clean or not trunc_6000_clean:
+            raise RuntimeError("Lingering child/descendant process detected after mcp-trunc-proxy exit")
 
     rows = []
-    for idx, case in enumerate(cases, start=1):
+    for case in cases:
         cid = case["case_id"]
-        blind_id = case.get("blind_id", f"sample_{idx:02d}")
         raw_text = case["raw_log"]
         row: dict[str, Any] = {
-            "blind_id": blind_id,
+            "blind_id": case["blind_id"],
             "case_id": cid,
-            "negative_control": bool(case.get("negative_control", False)),
-            "expected_line": int(case.get("expected_line", 0)),
-            "expected_keywords": list(case.get("expected_keywords", [])),
-            "expected_verdict": case.get("expected_verdict", ""),
-            "synthetic_secrets": list(case.get("synthetic_secrets", [])),
+            "negative_control": bool(case["negative_control"]),
+            "expected_line": int(case["expected_line"]),
+            "expected_keywords": list(case["expected_keywords"]),
+            "expected_verdict": str(case["expected_verdict"]),
+            "synthetic_secrets": list(case["synthetic_secrets"]),
             "raw_est_tokens": est_tokens(raw_text),
             "raw_text": raw_text,
             "shield": shield[cid],
@@ -332,24 +413,34 @@ def main() -> None:
             row["trunc_6000"] = trunc_6000[cid]
         rows.append(row)
 
+    shield_latencies = [r["shield"]["latency_ms"] for r in rows]
     totals: dict[str, Any] = {
+        "case_count": len(rows),
         "raw_est_tokens": sum(r["raw_est_tokens"] for r in rows),
         "shield_est_tokens": sum(r["shield"]["est_tokens"] for r in rows),
         "shield_recall_passed": sum(1 for r in rows if r["shield"]["recall"]),
         "shield_leaks": sum(r["shield"]["leaks"] for r in rows),
+        "shield_latency_avg_ms": round(sum(shield_latencies) / len(shield_latencies), 2),
+        "shield_latency_p50_ms": percentile(shield_latencies, 50),
+        "shield_latency_p95_ms": percentile(shield_latencies, 95),
+        "shield_process_group_clean": shield_clean,
     }
     if trunc_3200 is not None and trunc_6000 is not None:
+        t32_lat = [r["trunc_3200"]["latency_ms"] for r in rows]
+        t60_lat = [r["trunc_6000"]["latency_ms"] for r in rows]
         totals.update({
             "trunc_3200_est_tokens": sum(r["trunc_3200"]["est_tokens"] for r in rows),
             "trunc_6000_est_tokens": sum(r["trunc_6000"]["est_tokens"] for r in rows),
             "trunc_3200_leaks": sum(r["trunc_3200"]["leaks"] for r in rows),
             "trunc_6000_leaks": sum(r["trunc_6000"]["leaks"] for r in rows),
+            "trunc_3200_latency_p95_ms": percentile(t32_lat, 95),
+            "trunc_6000_latency_p95_ms": percentile(t60_lat, 95),
         })
 
     if totals["shield_leaks"] != 0:
         raise RuntimeError(f"Secret leak detected in shield output: {totals['shield_leaks']}")
-    if totals["shield_recall_passed"] != len(rows):
-        raise RuntimeError(f"Shield recall failed: {totals['shield_recall_passed']}/{len(rows)}")
+    if totals["shield_recall_passed"] != len(EXPECTED_CASE_IDS):
+        raise RuntimeError(f"Shield recall failed: {totals['shield_recall_passed']}/{len(EXPECTED_CASE_IDS)}")
 
     payload = {
         "mode": "smoke" if args.smoke else "head_to_head",
@@ -359,6 +450,7 @@ def main() -> None:
         "threshold_bytes": args.threshold_bytes,
         "discovered_tools": tools,
         "exit_codes": {"shield": shield_rc, "trunc_3200": trunc_3200_rc, "trunc_6000": trunc_6000_rc},
+        "process_group_clean": {"shield": shield_clean, "trunc_3200": trunc_3200_clean, "trunc_6000": trunc_6000_clean},
         "totals": totals,
         "cases": rows,
     }

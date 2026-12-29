@@ -85,6 +85,32 @@ public final class McpProtocolHandler {
             JsonNode params
     ) {}
 
+    /**
+     * Unified client-direction virtual tool admission outcome (CS-009 / CS-010).
+     * Ensures virtual tool calls share the exact same in-flight ID & capacity invariants
+     * as upstream-forwarded client requests regardless of arrival order.
+     */
+    public record VirtualToolAdmission(
+            VirtualToolDispatch dispatch,
+            String immediateErrorJson
+    ) {
+        public static VirtualToolAdmission notVirtual() {
+            return new VirtualToolAdmission(null, null);
+        }
+
+        public static VirtualToolAdmission admitted(VirtualToolDispatch dispatch) {
+            return new VirtualToolAdmission(dispatch, null);
+        }
+
+        public static VirtualToolAdmission rejected(String errorJson) {
+            return new VirtualToolAdmission(null, errorJson);
+        }
+
+        public boolean isVirtual() {
+            return dispatch != null || immediateErrorJson != null;
+        }
+    }
+
     private static final class PaginationChain {
         final long chainId;
         final long generation;
@@ -114,6 +140,7 @@ public final class McpProtocolHandler {
     private volatile boolean acceptingClientRequests = true;
     private final int maxPendingClientCalls;
     private final Map<String, PendingClientCall> clientPending = new ConcurrentHashMap<>();
+    private final Set<String> activeVirtualToolIds = new HashSet<>();
 
     // Catalog generation & per-chain cursor state (synchronized by catalogLock for atomic full-refresh transitions;
     // lock ordering invariant: always acquire lifecycleLock before catalogLock when both are needed)
@@ -197,12 +224,42 @@ public final class McpProtocolHandler {
         }
     }
 
+    /**
+     * Error for requests arriving AFTER shutdown freeze (never accepted).
+     */
     public String shuttingDownError(JsonNode idNode) {
         return errorJson(
                 isValidRequestId(idNode) ? idNode : null,
                 -32099,
                 "Session is shutting down; request was not accepted and will not be retried"
         );
+    }
+
+    /**
+     * Error for already-accepted local virtual tool calls aborted during shutdown before completion (CS-009).
+     */
+    public String acceptedVirtualToolAbortedError(JsonNode idNode) {
+        return errorJson(
+                isValidRequestId(idNode) ? idNode : null,
+                -32099,
+                "Session shut down while accepted virtual tool call was in flight; execution outcome is unknown and the request was NOT automatically retried"
+        );
+    }
+
+    public void releaseVirtualToolId(JsonNode idNode) {
+        if (!isValidRequestId(idNode)) {
+            return;
+        }
+        String key = idKey(idNode);
+        synchronized (lifecycleLock) {
+            activeVirtualToolIds.remove(key);
+        }
+    }
+
+    int totalInFlightClientCount() {
+        synchronized (lifecycleLock) {
+            return clientPending.size() + activeVirtualToolIds.size();
+        }
     }
 
     public String getDetectedProtocol() {
@@ -227,43 +284,65 @@ public final class McpProtocolHandler {
      * executes locally with its matching JSON-RPC id even across a concurrent catalog collision rename.
      */
     public Optional<VirtualToolDispatch> prepareVirtualToolCall(String rawJson) {
+        VirtualToolAdmission admission = admitVirtualToolCall(rawJson);
+        return Optional.ofNullable(admission.dispatch());
+    }
+
+    /**
+     * Atomically checks virtual-tool routing AND enforces the exact same client-direction
+     * admission freeze, duplicate-ID, and pending-capacity invariants as upstream requests (CS-009/CS-010).
+     * When admitted, reserves the request ID in activeVirtualToolIds until releaseVirtualToolId() is called.
+     */
+    public VirtualToolAdmission admitVirtualToolCall(String rawJson) {
         try {
             JsonNode root = mapper.readTree(rawJson);
             if (!(root instanceof ObjectNode obj)) {
-                return Optional.empty();
+                return VirtualToolAdmission.notVirtual();
             }
             if (!obj.has("id") || obj.get("id").isNull() || !isValidRequestId(obj.get("id"))) {
-                return Optional.empty();
+                return VirtualToolAdmission.notVirtual();
             }
             if (!obj.has("method") || !"tools/call".equals(obj.get("method").asText())) {
-                return Optional.empty();
+                return VirtualToolAdmission.notVirtual();
             }
             JsonNode params = obj.get("params");
             if (params == null || !params.has("name") || !params.get("name").isTextual()) {
-                return Optional.empty();
+                return VirtualToolAdmission.notVirtual();
             }
             String toolName = params.get("name").asText();
-            String idKey = idKey(obj.get("id"));
+            JsonNode idNode = obj.get("id");
+            String idKey = idKey(idNode);
             VirtualToolKind kind;
             synchronized (lifecycleLock) {
-                if (!acceptingClientRequests || clientPending.containsKey(idKey)) {
-                    return Optional.empty();
-                }
                 synchronized (catalogLock) {
                     if (toolName.equals(readChunkToolName)) {
                         kind = VirtualToolKind.READ_CHUNK;
                     } else if (toolName.equals(searchToolName)) {
                         kind = VirtualToolKind.SEARCH_OUTPUT;
                     } else {
-                        return Optional.empty();
+                        return VirtualToolAdmission.notVirtual();
                     }
                 }
+                if (!acceptingClientRequests) {
+                    return VirtualToolAdmission.rejected(shuttingDownError(idNode));
+                }
+                if (clientPending.containsKey(idKey) || activeVirtualToolIds.contains(idKey)) {
+                    return VirtualToolAdmission.rejected(errorJson(idNode, -32600,
+                            "Duplicate in-flight request id; original correlation preserved"));
+                }
+                if (clientPending.size() + activeVirtualToolIds.size() >= maxPendingClientCalls) {
+                    stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "PENDING_CAPACITY_REJECTED",
+                            0, 0, 0, 0, 0, 0L);
+                    return VirtualToolAdmission.rejected(errorJson(idNode, -32029,
+                            "In-flight client request capacity reached (max=" + maxPendingClientCalls + "); retry later"));
+                }
+                activeVirtualToolIds.add(idKey);
             }
-            return Optional.of(new VirtualToolDispatch(
-                    obj.get("id").deepCopy(), kind, toolName, params.deepCopy()
+            return VirtualToolAdmission.admitted(new VirtualToolDispatch(
+                    idNode.deepCopy(), kind, toolName, params.deepCopy()
             ));
         } catch (Exception e) {
-            return Optional.empty();
+            return VirtualToolAdmission.notVirtual();
         }
     }
 
@@ -340,7 +419,7 @@ public final class McpProtocolHandler {
                 if (!acceptingClientRequests) {
                     return Action.toClient(shuttingDownError(idNode));
                 }
-                if (clientPending.containsKey(idKey)) {
+                if (clientPending.containsKey(idKey) || activeVirtualToolIds.contains(idKey)) {
                     return Action.toClient(errorJson(idNode, -32600,
                             "Duplicate in-flight request id; original correlation preserved"));
                 }
@@ -359,7 +438,7 @@ public final class McpProtocolHandler {
                         return Action.toClient(errorJson(idNode, -32001,
                                 "Execution denied by policy for tool: " + toolName));
                     }
-                    if (clientPending.size() >= maxPendingClientCalls) {
+                    if (clientPending.size() + activeVirtualToolIds.size() >= maxPendingClientCalls) {
                         stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "PENDING_CAPACITY_REJECTED",
                                 0, 0, 0, 0, 0, 0L);
                         return Action.toClient(errorJson(idNode, -32029,
@@ -396,11 +475,11 @@ public final class McpProtocolHandler {
             if (!acceptingClientRequests) {
                 return Action.toClient(shuttingDownError(idNode));
             }
-            if (clientPending.containsKey(idKey)) {
+            if (clientPending.containsKey(idKey) || activeVirtualToolIds.contains(idKey)) {
                 return Action.toClient(errorJson(idNode, -32600,
                         "Duplicate in-flight request id; original correlation preserved"));
             }
-            if (clientPending.size() >= maxPendingClientCalls) {
+            if (clientPending.size() + activeVirtualToolIds.size() >= maxPendingClientCalls) {
                 stats.record(sessionId, safeProtocol(), redactor.redactLine(method), "PENDING_CAPACITY_REJECTED",
                         0, 0, 0, 0, 0, 0L);
                 return Action.toClient(errorJson(idNode, -32029,
@@ -618,6 +697,7 @@ public final class McpProtocolHandler {
                 ambiguousCursors.clear();
                 paginationCapacityExhausted = false;
             }
+            activeVirtualToolIds.clear();
         }
         List<String> errors = new ArrayList<>();
         String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);

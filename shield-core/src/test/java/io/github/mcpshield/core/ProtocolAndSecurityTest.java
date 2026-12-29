@@ -2161,4 +2161,81 @@ class ProtocolAndSecurityTest {
         assertEquals(0, handler.inFlightCursorOwnerCount());
         assertTrue(handler.failAllPendingClientCalls("shutdown-again").isEmpty());
     }
+
+    @Test
+    void cs010UnifiedAdmissionRejectsDuplicateInFlightAcrossBothOrders() {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 64,
+                Set.of("*"), Set.of(), Set.of("fetch_log"),
+                "shield_", 60, 1024 * 1024, List.of("com.erp."), ""
+        );
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null),
+                "s-cs010-both", "u-cs010-both", 16, 2
+        );
+
+        // Order A: upstream request id=1 in-flight -> duplicate virtual tool id=1 rejected with -32600
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}"
+        ).forwardToUpstream());
+        McpProtocolHandler.VirtualToolAdmission dupVirtual = handler.admitVirtualToolCall(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"ev_x\"}}}"
+        );
+        assertTrue(dupVirtual.isVirtual());
+        assertNull(dupVirtual.dispatch());
+        assertTrue(dupVirtual.immediateErrorJson().contains("-32600"), dupVirtual.immediateErrorJson());
+        assertEquals(1, handler.totalInFlightClientCount());
+
+        // Order B: admit virtual tool id=2 -> now at unified capacity 2 (1 upstream + 1 virtual)
+        McpProtocolHandler.VirtualToolAdmission vAdmitted = handler.admitVirtualToolCall(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"ev_x\"}}}"
+        );
+        assertNotNull(vAdmitted.dispatch());
+        assertEquals(2, handler.totalInFlightClientCount());
+
+        // While virtual id=2 is in-flight: duplicate upstream id=2 rejected (-32600) AND duplicate virtual id=2 rejected (-32600)
+        McpProtocolHandler.Action dupUpstream = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}"
+        );
+        assertNull(dupUpstream.forwardToUpstream());
+        assertTrue(dupUpstream.respondToClient().contains("-32600"), dupUpstream.respondToClient());
+
+        McpProtocolHandler.VirtualToolAdmission dupVirtual2 = handler.admitVirtualToolCall(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"ev_x\"}}}"
+        );
+        assertNull(dupVirtual2.dispatch());
+        assertTrue(dupVirtual2.immediateErrorJson().contains("-32600"), dupVirtual2.immediateErrorJson());
+
+        // Capacity overflow (id=3) rejected with -32029 for both upstream and virtual calls
+        McpProtocolHandler.Action capUp = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}"
+        );
+        assertNull(capUp.forwardToUpstream());
+        assertTrue(capUp.respondToClient().contains("-32029"), capUp.respondToClient());
+
+        McpProtocolHandler.VirtualToolAdmission capVirt = handler.admitVirtualToolCall(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"ev_x\"}}}"
+        );
+        assertNull(capVirt.dispatch());
+        assertTrue(capVirt.immediateErrorJson().contains("-32029"), capVirt.immediateErrorJson());
+
+        // Bidirectional legal same-ID (server->client request id=2 + client->server response id=2) remains unaffected
+        assertNotNull(handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"roots/list\",\"params\":{}}"
+        ).respondToClient());
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"roots\":[]}}"
+        ).forwardToUpstream());
+        assertEquals(2, handler.totalInFlightClientCount());
+
+        // Complete upstream id=1 and release virtual id=2 -> full recovery
+        assertNotNull(handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}").respondToClient());
+        handler.releaseVirtualToolId(vAdmitted.dispatch().idNode());
+        assertEquals(0, handler.totalInFlightClientCount());
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}"
+        ).forwardToUpstream());
+        assertEquals(1, handler.totalInFlightClientCount());
+    }
 }

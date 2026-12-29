@@ -392,33 +392,36 @@ public final class StdioProxyRunner {
                         }
                         break;
                     }
-                    // Atomic receive-time virtual tool routing (CS-007) with explicit bounded concurrency (CS-005)
-                    // and shutdown admission freeze (CS-009)
-                    Optional<McpProtocolHandler.VirtualToolDispatch> virtualOpt = handler.prepareVirtualToolCall(line);
-                    if (virtualOpt.isPresent()) {
-                        McpProtocolHandler.VirtualToolDispatch dispatch = virtualOpt.get();
-                        String vKey = dispatch.idNode().isTextual()
-                                ? "s:" + dispatch.idNode().asText()
-                                : "n:" + dispatch.idNode().asText();
-                        boolean submitted = false;
-                        synchronized (virtualAdmissionLock) {
+                    // Atomic receive-time virtual tool routing (CS-007) sharing unified client-direction
+                    // admission freeze, duplicate-ID, and capacity invariants (CS-005/CS-009/CS-010)
+                    McpProtocolHandler.VirtualToolAdmission vAdmission;
+                    synchronized (virtualAdmissionLock) {
+                        vAdmission = handler.admitVirtualToolCall(line);
+                        if (vAdmission.isVirtual()) {
+                            if (vAdmission.immediateErrorJson() != null) {
+                                safeWriteLine(clientWriter, clientWriteLock, vAdmission.immediateErrorJson());
+                                if (closing.get() || !handler.isAcceptingClientRequests()) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            McpProtocolHandler.VirtualToolDispatch dispatch = vAdmission.dispatch();
+                            String vKey = dispatch.idNode().isTextual()
+                                    ? "s:" + dispatch.idNode().asText()
+                                    : "n:" + dispatch.idNode().asText();
                             if (closing.get() || !handler.isAcceptingClientRequests()) {
+                                handler.releaseVirtualToolId(dispatch.idNode());
                                 safeWriteLine(clientWriter, clientWriteLock,
                                         handler.shuttingDownError(dispatch.idNode()));
                                 break;
                             }
-                            if (activeVirtualDispatches.putIfAbsent(vKey, dispatch.idNode()) != null) {
-                                safeWriteLine(clientWriter, clientWriteLock,
-                                        "{\"jsonrpc\":\"2.0\",\"id\":" + dispatch.idNode().toString()
-                                                + ",\"error\":{\"code\":-32600,\"message\":\"Duplicate in-flight virtual tool request id\"}}");
-                                continue;
-                            }
                             if (!virtualToolPermits.tryAcquire()) {
-                                activeVirtualDispatches.remove(vKey);
+                                handler.releaseVirtualToolId(dispatch.idNode());
                                 writeLine(clientWriter, clientWriteLock,
                                         handler.virtualToolSaturatedError(dispatch.idNode(), maxConcurrentVirtualTools));
                                 continue;
                             }
+                            activeVirtualDispatches.put(vKey, dispatch.idNode());
                             virtualToolExecutor.execute(() -> {
                                 try {
                                     if (virtualToolExecutionHook != null) {
@@ -431,12 +434,10 @@ public final class StdioProxyRunner {
                                 } catch (IOException ignored) {
                                     activeVirtualDispatches.remove(vKey);
                                 } finally {
+                                    handler.releaseVirtualToolId(dispatch.idNode());
                                     virtualToolPermits.release();
                                 }
                             });
-                            submitted = true;
-                        }
-                        if (submitted) {
                             continue;
                         }
                     }
@@ -457,13 +458,13 @@ public final class StdioProxyRunner {
             } catch (IOException ignored) {
             } finally {
                 clientEof.set(true);
+                // Signal shutdown BEFORE closing upstreamWriter so a wedged non-consuming upstream
+                // never prevents sessionDone from unblocking the bounded shutdown sequence (CS-009).
+                sessionDone.countDown();
                 try {
-                    synchronized (upstreamWriteLock) {
-                        upstreamWriter.close();
-                    }
+                    upstream.getOutputStream().close();
                 } catch (IOException ignored) {
                 }
-                sessionDone.countDown();
             }
         });
 
@@ -477,14 +478,17 @@ public final class StdioProxyRunner {
                 virtualToolExecutor.shutdown();
             }
             clientInPump.interrupt();
-            try {
-                synchronized (upstreamWriteLock) {
-                    upstreamWriter.close();
+            // Close raw upstream stdin stream asynchronously without blocking on upstreamWriteLock,
+            // so an alive non-consuming upstream with a full stdin pipe can NEVER deadlock shutdown (CS-009).
+            Thread stdinCloser = Thread.ofVirtual().name("mcp-shield-stdin-close").start(() -> {
+                try {
+                    upstream.getOutputStream().close();
+                } catch (IOException ignored) {
                 }
-            } catch (IOException ignored) {
-            }
+            });
 
-            // 2. Wait bounded time for in-flight virtual tool tasks to finish cleanly; fail any remaining exactly once
+            // 2. Wait bounded time for in-flight virtual tool tasks to finish cleanly; fail any remaining
+            // already-accepted local tasks with accurate unknown-outcome semantics (never "was not accepted").
             try {
                 if (!virtualToolExecutor.awaitTermination(graceShutdownMs, TimeUnit.MILLISECONDS)) {
                     virtualToolExecutor.shutdownNow();
@@ -496,7 +500,8 @@ public final class StdioProxyRunner {
             for (String vKey : new ArrayList<>(activeVirtualDispatches.keySet())) {
                 JsonNode pendingVId = activeVirtualDispatches.remove(vKey);
                 if (pendingVId != null) {
-                    safeWriteLine(clientWriter, clientWriteLock, handler.shuttingDownError(pendingVId));
+                    handler.releaseVirtualToolId(pendingVId);
+                    safeWriteLine(clientWriter, clientWriteLock, handler.acceptedVirtualToolAbortedError(pendingVId));
                 }
             }
 
@@ -513,6 +518,7 @@ public final class StdioProxyRunner {
                 }
             }
             int exitCode = upstream.isAlive() ? 137 : upstream.exitValue();
+            stdinCloser.join(200L);
 
             // 4. Wait bounded time for stdout/stderr pumps to finish draining
             upstreamOutPump.join(graceShutdownMs);
