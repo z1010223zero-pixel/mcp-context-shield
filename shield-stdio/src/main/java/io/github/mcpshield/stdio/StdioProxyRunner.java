@@ -17,16 +17,21 @@ import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
+import com.fasterxml.jackson.databind.JsonNode;
+
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Consumer;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Single-upstream stdio proxy powered by Java 21 Virtual Threads.
@@ -269,6 +274,8 @@ public final class StdioProxyRunner {
                 maxConcurrentVirtualTools, Thread.ofVirtual().name("mcp-shield-vtool-", 0).factory()
         );
         Semaphore virtualToolPermits = new Semaphore(maxConcurrentVirtualTools);
+        Object virtualAdmissionLock = new Object();
+        Map<String, JsonNode> activeVirtualDispatches = new ConcurrentHashMap<>();
 
         long stderrDrainCap = Math.max((long) maxStderrLineChars * 16L, 16_384L);
 
@@ -377,38 +384,74 @@ public final class StdioProxyRunner {
                         continue;
                     }
                     if (!upstream.isAlive()) {
+                        handler.freezeAdmission();
                         proxyErr.println("[mcp-shield] Upstream process exited unexpectedly (code=" + upstream.exitValue() + ")");
+                        McpProtocolHandler.Action rejected = handler.onClientMessage(line);
+                        if (rejected.respondToClient() != null) {
+                            safeWriteLine(clientWriter, clientWriteLock, rejected.respondToClient());
+                        }
                         break;
                     }
-                    // Atomic receive-time virtual tool routing (CS-007) with explicit bounded concurrency & saturation error (CS-005)
+                    // Atomic receive-time virtual tool routing (CS-007) with explicit bounded concurrency (CS-005)
+                    // and shutdown admission freeze (CS-009)
                     Optional<McpProtocolHandler.VirtualToolDispatch> virtualOpt = handler.prepareVirtualToolCall(line);
                     if (virtualOpt.isPresent()) {
                         McpProtocolHandler.VirtualToolDispatch dispatch = virtualOpt.get();
-                        if (!virtualToolPermits.tryAcquire()) {
-                            writeLine(clientWriter, clientWriteLock,
-                                    handler.virtualToolSaturatedError(dispatch.idNode(), maxConcurrentVirtualTools));
+                        String vKey = dispatch.idNode().isTextual()
+                                ? "s:" + dispatch.idNode().asText()
+                                : "n:" + dispatch.idNode().asText();
+                        boolean submitted = false;
+                        synchronized (virtualAdmissionLock) {
+                            if (closing.get() || !handler.isAcceptingClientRequests()) {
+                                safeWriteLine(clientWriter, clientWriteLock,
+                                        handler.shuttingDownError(dispatch.idNode()));
+                                break;
+                            }
+                            if (activeVirtualDispatches.putIfAbsent(vKey, dispatch.idNode()) != null) {
+                                safeWriteLine(clientWriter, clientWriteLock,
+                                        "{\"jsonrpc\":\"2.0\",\"id\":" + dispatch.idNode().toString()
+                                                + ",\"error\":{\"code\":-32600,\"message\":\"Duplicate in-flight virtual tool request id\"}}");
+                                continue;
+                            }
+                            if (!virtualToolPermits.tryAcquire()) {
+                                activeVirtualDispatches.remove(vKey);
+                                writeLine(clientWriter, clientWriteLock,
+                                        handler.virtualToolSaturatedError(dispatch.idNode(), maxConcurrentVirtualTools));
+                                continue;
+                            }
+                            virtualToolExecutor.execute(() -> {
+                                try {
+                                    if (virtualToolExecutionHook != null) {
+                                        virtualToolExecutionHook.accept(dispatch);
+                                    }
+                                    String respJson = handler.executeVirtualTool(dispatch);
+                                    if (activeVirtualDispatches.remove(vKey) != null) {
+                                        writeLine(clientWriter, clientWriteLock, respJson);
+                                    }
+                                } catch (IOException ignored) {
+                                    activeVirtualDispatches.remove(vKey);
+                                } finally {
+                                    virtualToolPermits.release();
+                                }
+                            });
+                            submitted = true;
+                        }
+                        if (submitted) {
                             continue;
                         }
-                        virtualToolExecutor.execute(() -> {
-                            try {
-                                if (virtualToolExecutionHook != null) {
-                                    virtualToolExecutionHook.accept(dispatch);
-                                }
-                                String respJson = handler.executeVirtualTool(dispatch);
-                                writeLine(clientWriter, clientWriteLock, respJson);
-                            } catch (IOException ignored) {
-                            } finally {
-                                virtualToolPermits.release();
-                            }
-                        });
-                        continue;
                     }
                     McpProtocolHandler.Action action = handler.onClientMessage(line);
                     if (action.respondToClient() != null) {
                         writeLine(clientWriter, clientWriteLock, action.respondToClient());
                     }
                     if (action.forwardToUpstream() != null) {
-                        writeLine(upstreamWriter, upstreamWriteLock, action.forwardToUpstream());
+                        try {
+                            writeLine(upstreamWriter, upstreamWriteLock, action.forwardToUpstream());
+                        } catch (IOException writeErr) {
+                            handler.failSinglePendingClientCall(line, "upstream_write_failed")
+                                    .ifPresent(err -> safeWriteLine(clientWriter, clientWriteLock, err));
+                            break;
+                        }
                     }
                 }
             } catch (IOException ignored) {
@@ -427,7 +470,12 @@ public final class StdioProxyRunner {
         try {
             sessionDone.await();
         } finally {
-            closing.set(true);
+            // 1. Atomically freeze all new admissions (upstream requests AND virtual tool submissions) before draining (CS-009)
+            synchronized (virtualAdmissionLock) {
+                closing.set(true);
+                handler.freezeAdmission();
+                virtualToolExecutor.shutdown();
+            }
             clientInPump.interrupt();
             try {
                 synchronized (upstreamWriteLock) {
@@ -436,8 +484,7 @@ public final class StdioProxyRunner {
             } catch (IOException ignored) {
             }
 
-            // Wait bounded time for in-flight virtual tool tasks to finish cleanly
-            virtualToolExecutor.shutdown();
+            // 2. Wait bounded time for in-flight virtual tool tasks to finish cleanly; fail any remaining exactly once
             try {
                 if (!virtualToolExecutor.awaitTermination(graceShutdownMs, TimeUnit.MILLISECONDS)) {
                     virtualToolExecutor.shutdownNow();
@@ -446,8 +493,14 @@ public final class StdioProxyRunner {
                 virtualToolExecutor.shutdownNow();
                 Thread.currentThread().interrupt();
             }
+            for (String vKey : new ArrayList<>(activeVirtualDispatches.keySet())) {
+                JsonNode pendingVId = activeVirtualDispatches.remove(vKey);
+                if (pendingVId != null) {
+                    safeWriteLine(clientWriter, clientWriteLock, handler.shuttingDownError(pendingVId));
+                }
+            }
 
-            // Bounded upstream shutdown: never hang indefinitely on waitFor()
+            // 3. Bounded upstream shutdown: never hang indefinitely on waitFor()
             boolean exited = upstream.waitFor(graceShutdownMs, TimeUnit.MILLISECONDS);
             if (!exited) {
                 proxyErr.println("[mcp-shield] Upstream did not exit within " + graceShutdownMs + "ms; sending destroy()");
@@ -461,11 +514,11 @@ public final class StdioProxyRunner {
             }
             int exitCode = upstream.isAlive() ? 137 : upstream.exitValue();
 
-            // Wait bounded time for stdout/stderr pumps to finish draining
+            // 4. Wait bounded time for stdout/stderr pumps to finish draining
             upstreamOutPump.join(graceShutdownMs);
             stderrPump.join(graceShutdownMs);
 
-            // Emit clear JSON-RPC errors for any still-pending client calls (never auto-retry)
+            // 5. Atomically emit exact-once JSON-RPC errors for any still-pending client calls (never auto-retry)
             String reason = upstreamOversizedFrame.get()
                     ? "upstream_frame_exceeded_limit=" + maxFrameChars
                     : (clientOversizedFrame.get()
@@ -473,14 +526,18 @@ public final class StdioProxyRunner {
                         : "exitCode=" + exitCode);
             List<String> pendingErrors = handler.failAllPendingClientCalls(reason);
             for (String errJson : pendingErrors) {
-                try {
-                    writeLine(clientWriter, clientWriteLock, errJson);
-                } catch (IOException ignored) {
-                }
+                safeWriteLine(clientWriter, clientWriteLock, errJson);
             }
 
             store.clearSession(sessionId);
             return exitCode;
+        }
+    }
+
+    private static void safeWriteLine(BufferedWriter writer, Object lock, String json) {
+        try {
+            writeLine(writer, lock, json);
+        } catch (IOException ignored) {
         }
     }
 

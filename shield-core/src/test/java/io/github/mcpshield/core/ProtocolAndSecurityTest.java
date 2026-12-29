@@ -2032,4 +2032,133 @@ class ProtocolAndSecurityTest {
         assertFalse(m3.contains("fake_mismatch_307"));
         assertEquals("KV_SECRET_COMPOUND_UNCLOSED", mismatchSr.getCompoundFailClosedTag());
     }
+
+    @Test
+    void cs010InvalidDuplicateAndBoundedClientPendingPreserveOriginalCorrelationAndPagination() throws Exception {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 64,
+                Set.of("*"), Set.of(), Set.of("fetch_log"),
+                "shield_", 60, 1024 * 1024, List.of("com.erp."), ""
+        );
+        RedactionEngine redactor = new RedactionEngine();
+        EvidenceStore store = new EvidenceStore(60, 1024 * 1024);
+        JvmLogCompressor compressor = new JvmLogCompressor(cfg.businessPackagePrefixes());
+        StatsLogger stats = new StatsLogger(null);
+        // Tight pending capacity (maxPendingClientCalls = 2) for deterministic saturation & recovery testing
+        McpProtocolHandler handler = new McpProtocolHandler(cfg, redactor, store, compressor, stats, "s-cs010", "u-cs010", 16, 2);
+
+        // 1. Invalid JSON-RPC ID types (boolean / object / array) rejected with -32600 without polluting pending or pagination
+        for (String badId : List.of("true", "{\"k\":1}", "[1,2]")) {
+            McpProtocolHandler.Action bad = handler.onClientMessage(
+                    "{\"jsonrpc\":\"2.0\",\"id\":" + badId + ",\"method\":\"tools/list\",\"params\":{}}"
+            );
+            assertNull(bad.forwardToUpstream());
+            assertNotNull(bad.respondToClient());
+            assertTrue(bad.respondToClient().contains("-32600"), bad.respondToClient());
+        }
+        assertEquals(0, handler.pendingClientIds().size());
+        assertEquals(0, handler.activePaginationChainCount());
+        assertEquals(0, handler.inFlightCursorOwnerCount());
+
+        // 2. Start legitimate multi-page tools/list (id=1), get page 1 with nextCursor="c1"
+        McpProtocolHandler.Action p1Req = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+        );
+        assertNotNull(p1Req.forwardToUpstream());
+        McpProtocolHandler.Action p1Resp = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_log\"}],\"nextCursor\":\"c1\"}}"
+        );
+        assertNotNull(p1Resp.respondToClient());
+        assertEquals(1, handler.activePaginationChainCount());
+
+        // 3. Send legitimate page-2 continuation (id=2, cursor="c1") -> claims c1
+        McpProtocolHandler.Action p2Req = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"c1\"}}"
+        );
+        assertNotNull(p2Req.forwardToUpstream());
+        assertEquals(1, handler.inFlightCursorOwnerCount());
+
+        // 4. Duplicate in-flight id=2 MUST be rejected with -32600 WITHOUT overwriting id=2 or leaking pagination state
+        McpProtocolHandler.Action dup = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_log\",\"arguments\":{}}}"
+        );
+        assertNull(dup.forwardToUpstream());
+        assertTrue(dup.respondToClient().contains("-32600"), dup.respondToClient());
+        assertEquals(1, handler.pendingClientIds().size());
+        assertEquals(1, handler.inFlightCursorOwnerCount());
+
+        // 5. Bidirectional same-ID isolation: server sends request id=2 while client id=2 is in-flight
+        McpProtocolHandler.Action srvReq = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"roots/list\",\"params\":{}}"
+        );
+        assertNotNull(srvReq.respondToClient());
+        McpProtocolHandler.Action cliRespToSrv = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"roots\":[]}}"
+        );
+        assertNotNull(cliRespToSrv.forwardToUpstream());
+        assertEquals(1, handler.pendingClientIds().size()); // client id=2 still intact!
+
+        // 6. Fill capacity (id=3 -> pending size 2), then id=4 rejected with -32029 without touching pagination
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}"
+        ).forwardToUpstream());
+        McpProtocolHandler.Action capReject = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}"
+        );
+        assertNull(capReject.forwardToUpstream());
+        assertTrue(capReject.respondToClient().contains("-32029"), capReject.respondToClient());
+        assertEquals(2, handler.pendingClientIds().size());
+
+        // 7. Complete out-of-order: id=3 completes, then id=2 completes page 2 -> catalog publishes & capacity recovers
+        assertNotNull(handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}").respondToClient());
+        McpProtocolHandler.Action p2Resp = handler.onUpstreamMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"other_tool\"}]}}"
+        );
+        assertNotNull(p2Resp.respondToClient());
+        assertTrue(p2Resp.respondToClient().contains("shield_read_chunk"));
+        assertEquals(0, handler.pendingClientIds().size());
+        assertEquals(0, handler.inFlightCursorOwnerCount());
+
+        // 8. Post-recovery request succeeds cleanly
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{}}"
+        ).forwardToUpstream());
+        assertEquals(1, handler.pendingClientIds().size());
+    }
+
+    @Test
+    void cs009FreezeAdmissionRejectsNewRequestsAndDrainsPendingAtomically() {
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 64,
+                Set.of("*"), Set.of(), Set.of("fetch_log"),
+                "shield_", 60, 1024 * 1024, List.of("com.erp."), ""
+        );
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, new RedactionEngine(), new EvidenceStore(60, 1024 * 1024),
+                new JvmLogCompressor(cfg.businessPackagePrefixes()), new StatsLogger(null), "s-cs009", "u-cs009"
+        );
+        assertNotNull(handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}"
+        ).forwardToUpstream());
+        handler.freezeAdmission();
+        assertFalse(handler.isAcceptingClientRequests());
+
+        // New requests after freeze are rejected with -32099 and never registered
+        McpProtocolHandler.Action rejected = handler.onClientMessage(
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"params\":{}}"
+        );
+        assertNull(rejected.forwardToUpstream());
+        assertTrue(rejected.respondToClient().contains("-32099"), rejected.respondToClient());
+        assertEquals(List.of("n:10"), handler.pendingClientIds());
+
+        // failAllPendingClientCalls drains id=10 exactly once and leaves pending & pagination empty
+        List<String> drained = handler.failAllPendingClientCalls("shutdown");
+        assertEquals(1, drained.size());
+        assertTrue(drained.get(0).contains("\"id\":10"));
+        assertTrue(drained.get(0).contains("-32099"));
+        assertTrue(handler.pendingClientIds().isEmpty());
+        assertEquals(0, handler.activePaginationChainCount());
+        assertEquals(0, handler.inFlightCursorOwnerCount());
+        assertTrue(handler.failAllPendingClientCalls("shutdown-again").isEmpty());
+    }
 }

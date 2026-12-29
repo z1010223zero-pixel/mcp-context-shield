@@ -1498,4 +1498,86 @@ class StdioSubprocessIntegrationTest {
         assertFalse(mismatchErrText.contains("FAKE_MISMATCH_AFTER_504"), mismatchErrText);
         assertTrue(mismatchErrText.contains("[REDACTED:KV_SECRET_COMPOUND_UNCLOSED:LINE_"), mismatchErrText);
     }
+
+    @Test
+    void cs009ControlledConcurrentShutdownFreezesAdmissionAndGuaranteesExactOnceTerminalOutcome() throws Exception {
+        // Upstream replies immediately to initialize & id=2, holds id=3 forever, and crashes on id=4
+        String upPy = String.join("\n",
+                "import sys, json, time",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid = msg.get('id')",
+                "    m = msg.get('method')",
+                "    if m == 'initialize':",
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-11-25','capabilities':{}}}), flush=True)",
+                "    elif m == 'ping' and mid == 2:",
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'ok':True}}), flush=True)",
+                "    elif m == 'ping' and mid == 3:",
+                "        # hold in-flight without replying",
+                "        pass",
+                "    elif m == 'ping' and mid == 4:",
+                "        sys.exit(9)"
+        );
+
+        java.io.PipedOutputStream clientWriteEnd = new java.io.PipedOutputStream();
+        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(clientWriteEnd);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+
+        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", upPy), 400L, 400L);
+        Thread proxyThread = Thread.ofVirtual().start(() -> {
+            try {
+                runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            }
+        });
+
+        try (java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(clientWriteEnd, StandardCharsets.UTF_8))) {
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n");
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n");
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n");
+            w.flush();
+            Thread.sleep(150);
+            // Trigger upstream crash while id=3 is in-flight, and send id=5 right during shutdown
+            w.write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":{}}\n");
+            w.flush();
+            Thread.sleep(100);
+            try {
+                w.write("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{}}\n");
+                w.flush();
+            } catch (Exception ignored) {
+            }
+        }
+
+        proxyThread.join(5_000L);
+        assertFalse(proxyThread.isAlive(), "Proxy must terminate within bounded shutdown timeout");
+
+        String outText = clientOut.toString(StandardCharsets.UTF_8);
+        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+        java.util.Map<Integer, Integer> counts = new java.util.HashMap<>();
+        java.util.Map<Integer, com.fasterxml.jackson.databind.JsonNode> lastResp = new java.util.HashMap<>();
+        for (String line : outText.split("\\R")) {
+            if (line.isBlank()) continue;
+            var node = om.readTree(line);
+            if (node.has("id") && node.get("id").isInt()) {
+                int id = node.get("id").asInt();
+                counts.merge(id, 1, Integer::sum);
+                lastResp.put(id, node);
+            }
+        }
+
+        // id=1 and id=2 succeeded exactly once; id=3 and id=4 received exactly one deterministic -32099 error
+        assertEquals(1, counts.getOrDefault(1, 0), outText);
+        assertEquals(1, counts.getOrDefault(2, 0), outText);
+        assertTrue(lastResp.get(2).has("result"), outText);
+        assertEquals(1, counts.getOrDefault(3, 0), outText);
+        assertEquals(-32099, lastResp.get(3).path("error").path("code").asInt(), outText);
+        assertEquals(1, counts.getOrDefault(4, 0), outText);
+        assertEquals(-32099, lastResp.get(4).path("error").path("code").asInt(), outText);
+        // If id=5 reached the proxy during shutdown, it must be rejected with -32099 (never succeed or duplicate)
+        if (counts.containsKey(5)) {
+            assertEquals(1, counts.get(5), outText);
+            assertEquals(-32099, lastResp.get(5).path("error").path("code").asInt(), outText);
+        }
+    }
 }

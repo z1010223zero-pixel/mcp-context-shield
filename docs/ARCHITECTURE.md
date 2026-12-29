@@ -18,7 +18,7 @@ Generic MCP truncation proxies (`head/tail` excerpts) frequently drop the actual
   - `RedactionEngine`: Multi-line-first egress redaction (replaces multi-line PEM private keys with equal-line-count markers so 1-indexed original line numbers never drift) + recursive JSON tree scrubbing for `error`, `_meta`, and non-compressed responses.
   - `EvidenceStore`: Session- and upstream-scoped in-memory cache for **already-redacted** text with TTL expiration, LRU byte cap, and explicit status codes (`ACCESS_DENIED`, `HANDLE_EXPIRED`, `HANDLE_EVICTED`). Never re-executes upstream tools.
   - `JvmLogCompressor`: Deterministic extractor for `Caused by` chains, business package stack frames, framework frame folding, thread state counts, blocked lock contention, JVM/timeout signals, exact `L<n>` anchors, and `INSUFFICIENT_EVIDENCE_WARNING` for negative cases.
-  - `McpProtocolHandler`: Same-version-in/out Classic (`2025-11-25`) and Modern (`2026-07-28`) JSON-RPC 2.0 state machine with isolated bidirectional pending ID tables (`clientPending` vs `serverPending`).
+  - `McpProtocolHandler`: Same-version-in/out Classic (`2025-11-25`) and Modern (`2026-07-28`) JSON-RPC 2.0 state machine with bounded `clientPending` (`max=256`), strict JSON-RPC ID validation, duplicate in-flight ID rejection, and zero unbounded server-side pending state (preserving strict bidirectional same-ID isolation).
   - `StatsLogger`: Numeric/enum-only JSONL metrics (zero bodies, zero arguments, zero credentials).
 - `shield-stdio`:
   - `StdioProxyRunner`: Spawns a single trusted upstream subprocess, redacts upstream `stderr`, ignores dirty non-JSON `stdout` lines safely, and enforces an 8 MiB frame guard.

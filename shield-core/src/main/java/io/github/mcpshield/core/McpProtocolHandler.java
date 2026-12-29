@@ -107,11 +107,16 @@ public final class McpProtocolHandler {
     private final String sessionId;
     private final String upstreamId;
 
-    // Separate bidirectional pending tables prevent client/server ID collision!
+    // Client-initiated pending table (server-initiated requests are forwarded without storing unbounded state,
+    // preserving strict bidirectional same-ID isolation). Guarded by lifecycleLock for atomic admission/drain (CS-009/CS-010).
+    public static final int DEFAULT_MAX_PENDING_CLIENT_CALLS = 256;
+    private final Object lifecycleLock = new Object();
+    private volatile boolean acceptingClientRequests = true;
+    private final int maxPendingClientCalls;
     private final Map<String, PendingClientCall> clientPending = new ConcurrentHashMap<>();
-    private final Map<String, String> serverPending = new ConcurrentHashMap<>();
 
-    // Catalog generation & per-chain cursor state (synchronized by catalogLock for atomic full-refresh transitions)
+    // Catalog generation & per-chain cursor state (synchronized by catalogLock for atomic full-refresh transitions;
+    // lock ordering invariant: always acquire lifecycleLock before catalogLock when both are needed)
     private final Object catalogLock = new Object();
     private final AtomicLong catalogGeneration = new AtomicLong(1L);
     private final AtomicLong nextChainId = new AtomicLong(1L);
@@ -137,7 +142,8 @@ public final class McpProtocolHandler {
             String sessionId,
             String upstreamId
     ) {
-        this(config, redactor, store, compressor, stats, sessionId, upstreamId, DEFAULT_MAX_ACTIVE_PAGINATION_CHAINS);
+        this(config, redactor, store, compressor, stats, sessionId, upstreamId,
+                DEFAULT_MAX_ACTIVE_PAGINATION_CHAINS, DEFAULT_MAX_PENDING_CLIENT_CALLS);
     }
 
     McpProtocolHandler(
@@ -150,6 +156,21 @@ public final class McpProtocolHandler {
             String upstreamId,
             int maxActivePaginationChains
     ) {
+        this(config, redactor, store, compressor, stats, sessionId, upstreamId,
+                maxActivePaginationChains, DEFAULT_MAX_PENDING_CLIENT_CALLS);
+    }
+
+    McpProtocolHandler(
+            ShieldConfig config,
+            RedactionEngine redactor,
+            EvidenceStore store,
+            JvmLogCompressor compressor,
+            StatsLogger stats,
+            String sessionId,
+            String upstreamId,
+            int maxActivePaginationChains,
+            int maxPendingClientCalls
+    ) {
         this.config = config;
         this.redactor = redactor;
         this.store = store;
@@ -158,8 +179,30 @@ public final class McpProtocolHandler {
         this.sessionId = sessionId;
         this.upstreamId = upstreamId;
         this.maxActivePaginationChains = Math.max(1, maxActivePaginationChains);
+        this.maxPendingClientCalls = Math.max(1, maxPendingClientCalls);
         this.readChunkToolName = config.virtualToolPrefix() + "read_chunk";
         this.searchToolName = config.virtualToolPrefix() + "search_output";
+    }
+
+    public boolean isAcceptingClientRequests() {
+        return acceptingClientRequests;
+    }
+
+    /**
+     * Atomically freezes admission of any new client requests or virtual tool calls during shutdown (CS-009).
+     */
+    public void freezeAdmission() {
+        synchronized (lifecycleLock) {
+            acceptingClientRequests = false;
+        }
+    }
+
+    public String shuttingDownError(JsonNode idNode) {
+        return errorJson(
+                isValidRequestId(idNode) ? idNode : null,
+                -32099,
+                "Session is shutting down; request was not accepted and will not be retried"
+        );
     }
 
     public String getDetectedProtocol() {
@@ -189,7 +232,7 @@ public final class McpProtocolHandler {
             if (!(root instanceof ObjectNode obj)) {
                 return Optional.empty();
             }
-            if (!obj.has("id") || obj.get("id").isNull()) {
+            if (!obj.has("id") || obj.get("id").isNull() || !isValidRequestId(obj.get("id"))) {
                 return Optional.empty();
             }
             if (!obj.has("method") || !"tools/call".equals(obj.get("method").asText())) {
@@ -200,14 +243,20 @@ public final class McpProtocolHandler {
                 return Optional.empty();
             }
             String toolName = params.get("name").asText();
+            String idKey = idKey(obj.get("id"));
             VirtualToolKind kind;
-            synchronized (catalogLock) {
-                if (toolName.equals(readChunkToolName)) {
-                    kind = VirtualToolKind.READ_CHUNK;
-                } else if (toolName.equals(searchToolName)) {
-                    kind = VirtualToolKind.SEARCH_OUTPUT;
-                } else {
+            synchronized (lifecycleLock) {
+                if (!acceptingClientRequests || clientPending.containsKey(idKey)) {
                     return Optional.empty();
+                }
+                synchronized (catalogLock) {
+                    if (toolName.equals(readChunkToolName)) {
+                        kind = VirtualToolKind.READ_CHUNK;
+                    } else if (toolName.equals(searchToolName)) {
+                        kind = VirtualToolKind.SEARCH_OUTPUT;
+                    } else {
+                        return Optional.empty();
+                    }
                 }
             }
             return Optional.of(new VirtualToolDispatch(
@@ -256,10 +305,9 @@ public final class McpProtocolHandler {
         boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
         boolean hasId = obj.has("id") && !obj.get("id").isNull();
 
-        // Client -> Server RESPONSE to a server-initiated request (Classic bidirectional flow)
+        // Client -> Server RESPONSE to a server-initiated request (Classic bidirectional flow):
+        // forward verbatim without touching clientPending so both directions stay completely isolated.
         if (!hasMethod && hasId) {
-            String idKey = idKey(obj.get("id"));
-            serverPending.remove(idKey);
             return Action.toUpstream(rawJson);
         }
 
@@ -276,6 +324,10 @@ public final class McpProtocolHandler {
         }
 
         JsonNode idNode = obj.get("id");
+        if (!isValidRequestId(idNode)) {
+            return Action.toClient(errorJson(null, -32600,
+                    "Invalid Request: JSON-RPC id must be a string or number"));
+        }
         String idKey = idKey(idNode);
 
         if ("tools/call".equals(method)) {
@@ -283,73 +335,101 @@ public final class McpProtocolHandler {
             String toolName = (params != null && params.has("name") && params.get("name").isTextual())
                     ? params.get("name").asText() : "";
 
-            // Handle local virtual tools atomically under catalogLock without ever touching upstream
             VirtualToolKind localKind = null;
-            synchronized (catalogLock) {
-                if (toolName.equals(readChunkToolName)) {
-                    localKind = VirtualToolKind.READ_CHUNK;
-                } else if (toolName.equals(searchToolName)) {
-                    localKind = VirtualToolKind.SEARCH_OUTPUT;
+            synchronized (lifecycleLock) {
+                if (!acceptingClientRequests) {
+                    return Action.toClient(shuttingDownError(idNode));
+                }
+                if (clientPending.containsKey(idKey)) {
+                    return Action.toClient(errorJson(idNode, -32600,
+                            "Duplicate in-flight request id; original correlation preserved"));
+                }
+                synchronized (catalogLock) {
+                    if (toolName.equals(readChunkToolName)) {
+                        localKind = VirtualToolKind.READ_CHUNK;
+                    } else if (toolName.equals(searchToolName)) {
+                        localKind = VirtualToolKind.SEARCH_OUTPUT;
+                    }
+                }
+                if (localKind == null) {
+                    // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
+                    if (!config.isExecutionAllowed(toolName)) {
+                        stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "EXECUTION_DENIED",
+                                0, 0, 0, 0, 0, 0L);
+                        return Action.toClient(errorJson(idNode, -32001,
+                                "Execution denied by policy for tool: " + toolName));
+                    }
+                    if (clientPending.size() >= maxPendingClientCalls) {
+                        stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "PENDING_CAPACITY_REJECTED",
+                                0, 0, 0, 0, 0, 0L);
+                        return Action.toClient(errorJson(idNode, -32029,
+                                "In-flight client request capacity reached (max=" + maxPendingClientCalls + "); retry later"));
+                    }
+                    long sendGen;
+                    ToolMeta sendMeta;
+                    synchronized (catalogLock) {
+                        sendGen = catalogGeneration.get();
+                        sendMeta = knownTools.get(toolName);
+                    }
+                    clientPending.put(idKey, new PendingClientCall(
+                            idNode.deepCopy(), method, toolName, System.nanoTime(), sendGen, null, sendMeta, null
+                    ));
+                    return Action.toUpstream(rawJson);
                 }
             }
             if (localKind == VirtualToolKind.READ_CHUNK) {
                 return Action.toClient(handleVirtualReadChunk(idNode, params, toolName));
             }
-            if (localKind == VirtualToolKind.SEARCH_OUTPUT) {
-                return Action.toClient(handleVirtualSearch(idNode, params, toolName));
-            }
-
-            // Enforce execution policy (allow verbatim or reject explicitly; never mutate arguments)
-            if (!config.isExecutionAllowed(toolName)) {
-                stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "EXECUTION_DENIED",
-                        0, 0, 0, 0, 0, 0L);
-                return Action.toClient(errorJson(idNode, -32001,
-                        "Execution denied by policy for tool: " + toolName));
-            }
-
-            // Snapshot generation AND send-time tool contract atomically under catalogLock
-            long sendGen;
-            ToolMeta sendMeta;
-            synchronized (catalogLock) {
-                sendGen = catalogGeneration.get();
-                sendMeta = knownTools.get(toolName);
-            }
-            clientPending.put(idKey, new PendingClientCall(
-                    idNode.deepCopy(), method, toolName, System.nanoTime(), sendGen, null, sendMeta, null
-            ));
-            return Action.toUpstream(rawJson);
+            return Action.toClient(handleVirtualSearch(idNode, params, toolName));
         }
 
         String requestCursor = null;
-        long sendGen;
-        PaginationChain boundChain = null;
         if ("tools/list".equals(method)) {
             JsonNode params = obj.get("params");
             JsonNode cursor = params != null ? params.get("cursor") : null;
             if (cursor != null && cursor.isTextual() && !cursor.asText().isEmpty()) {
                 requestCursor = cursor.asText();
             }
-            synchronized (catalogLock) {
-                sendGen = catalogGeneration.get();
-                if (requestCursor == null) {
-                    // Fresh page-1 starts its own uniquely identified chain at send time
-                    boundChain = new PaginationChain(nextChainId.getAndIncrement(), sendGen);
-                } else if (!ambiguousCursors.contains(requestCursor)) {
-                    // Continuation MUST claim an already-active chain at SEND TIME (strict single-use)
-                    PaginationChain claimed = activePaginationChains.remove(requestCursor);
-                    if (claimed != null && !claimed.invalidated) {
-                        boundChain = claimed;
-                        inFlightCursorOwners.put(requestCursor, claimed);
-                    }
-                }
-            }
-        } else {
-            sendGen = catalogGeneration.get();
         }
 
-        clientPending.put(idKey, new PendingClientCall(
-                idNode.deepCopy(), method, "", System.nanoTime(), sendGen, requestCursor, null, boundChain
-        ));
+        synchronized (lifecycleLock) {
+            if (!acceptingClientRequests) {
+                return Action.toClient(shuttingDownError(idNode));
+            }
+            if (clientPending.containsKey(idKey)) {
+                return Action.toClient(errorJson(idNode, -32600,
+                        "Duplicate in-flight request id; original correlation preserved"));
+            }
+            if (clientPending.size() >= maxPendingClientCalls) {
+                stats.record(sessionId, safeProtocol(), redactor.redactLine(method), "PENDING_CAPACITY_REJECTED",
+                        0, 0, 0, 0, 0, 0L);
+                return Action.toClient(errorJson(idNode, -32029,
+                        "In-flight client request capacity reached (max=" + maxPendingClientCalls + "); retry later"));
+            }
+            long sendGen;
+            PaginationChain boundChain = null;
+            if ("tools/list".equals(method)) {
+                synchronized (catalogLock) {
+                    sendGen = catalogGeneration.get();
+                    if (requestCursor == null) {
+                        // Fresh page-1 starts its own uniquely identified chain at send time
+                        boundChain = new PaginationChain(nextChainId.getAndIncrement(), sendGen);
+                    } else if (!ambiguousCursors.contains(requestCursor)) {
+                        // Continuation MUST claim an already-active chain at SEND TIME (strict single-use)
+                        PaginationChain claimed = activePaginationChains.remove(requestCursor);
+                        if (claimed != null && !claimed.invalidated) {
+                            boundChain = claimed;
+                            inFlightCursorOwners.put(requestCursor, claimed);
+                        }
+                    }
+                }
+            } else {
+                sendGen = catalogGeneration.get();
+            }
+            clientPending.put(idKey, new PendingClientCall(
+                    idNode.deepCopy(), method, "", System.nanoTime(), sendGen, requestCursor, null, boundChain
+            ));
+        }
         return Action.toUpstream(rawJson);
     }
 
@@ -368,9 +448,9 @@ public final class McpProtocolHandler {
         boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
         boolean hasId = obj.has("id") && !obj.get("id").isNull();
 
-        // Server -> Client REQUEST (Classic bidirectional request, e.g. roots/list, sampling/createMessage)
+        // Server -> Client REQUEST (Classic bidirectional request, e.g. roots/list, sampling/createMessage):
+        // never touches clientPending and stores no unbounded server-side state.
         if (hasMethod && hasId) {
-            serverPending.put(idKey(obj.get("id")), obj.get("method").asText());
             return finalizeClientEgress(obj, rawJson, false);
         }
 
@@ -383,13 +463,16 @@ public final class McpProtocolHandler {
             return finalizeClientEgress(obj, rawJson, false);
         }
 
-        // Server -> Client RESPONSE without id
-        if (!hasId) {
+        // Server -> Client RESPONSE without valid id
+        if (!hasId || !isValidRequestId(obj.get("id"))) {
             return finalizeClientEgress(obj, rawJson, false);
         }
 
         String idKey = idKey(obj.get("id"));
-        PendingClientCall pending = clientPending.remove(idKey);
+        PendingClientCall pending;
+        synchronized (lifecycleLock) {
+            pending = clientPending.remove(idKey);
+        }
         if (pending == null) {
             return finalizeClientEgress(obj, rawJson, false);
         }
@@ -475,15 +558,70 @@ public final class McpProtocolHandler {
      * Drains all unresolved client requests when the upstream process terminates unexpectedly,
      * emitting explicit JSON-RPC error responses without claiming non-execution and without retrying.
      */
-    public List<String> failAllPendingClientCalls(String reason) {
-        List<String> errors = new ArrayList<>();
-        String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);
-        for (String key : new ArrayList<>(clientPending.keySet())) {
-            PendingClientCall pending = clientPending.remove(key);
+    /**
+     * Fails and removes a single pending client request (e.g., if writing to upstream stdin fails
+     * immediately after admission), guaranteeing exact-once terminal outcome and zero leaked pagination state.
+     */
+    public Optional<String> failSinglePendingClientCall(String rawClientJson, String reason) {
+        try {
+            JsonNode root = mapper.readTree(rawClientJson);
+            if (!(root instanceof ObjectNode obj) || !obj.has("id") || !isValidRequestId(obj.get("id"))) {
+                return Optional.empty();
+            }
+            String key = idKey(obj.get("id"));
+            PendingClientCall pending;
+            synchronized (lifecycleLock) {
+                pending = clientPending.remove(key);
+            }
             if (pending == null) {
-                continue;
+                return Optional.empty();
             }
             releaseInFlightPaginationChain(pending, true);
+            String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);
+            long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
+            stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_WRITE_FAILED",
+                    0, 0, 0, 0, 0, ms);
+            return Optional.of(errorJson(
+                    pending.idNode(),
+                    -32099,
+                    "Upstream write failed (" + safeReason
+                            + "); execution outcome is unknown and the request was NOT automatically retried"
+            ));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    public List<String> failAllPendingClientCalls(String reason) {
+        List<PendingClientCall> drained = new ArrayList<>();
+        synchronized (lifecycleLock) {
+            acceptingClientRequests = false;
+            for (String key : new ArrayList<>(clientPending.keySet())) {
+                PendingClientCall pending = clientPending.remove(key);
+                if (pending != null) {
+                    drained.add(pending);
+                }
+            }
+            synchronized (catalogLock) {
+                for (PaginationChain c : activePaginationChains.values()) {
+                    if (c != null) {
+                        c.invalidated = true;
+                    }
+                }
+                for (PaginationChain c : inFlightCursorOwners.values()) {
+                    if (c != null) {
+                        c.invalidated = true;
+                    }
+                }
+                activePaginationChains.clear();
+                inFlightCursorOwners.clear();
+                ambiguousCursors.clear();
+                paginationCapacityExhausted = false;
+            }
+        }
+        List<String> errors = new ArrayList<>();
+        String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);
+        for (PendingClientCall pending : drained) {
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
                     0, 0, 0, 0, 0, ms);
@@ -968,6 +1106,10 @@ public final class McpProtocolHandler {
         return toJson(env);
     }
 
+    private static boolean isValidRequestId(JsonNode idNode) {
+        return idNode != null && (idNode.isTextual() || idNode.isNumber());
+    }
+
     private String idKey(JsonNode idNode) {
         return idNode.isTextual() ? "s:" + idNode.asText() : "n:" + idNode.asText();
     }
@@ -982,5 +1124,17 @@ public final class McpProtocolHandler {
 
     public List<String> pendingClientIds() {
         return new ArrayList<>(clientPending.keySet());
+    }
+
+    int activePaginationChainCount() {
+        synchronized (catalogLock) {
+            return activePaginationChains.size();
+        }
+    }
+
+    int inFlightCursorOwnerCount() {
+        synchronized (catalogLock) {
+            return inFlightCursorOwners.size();
+        }
     }
 }
