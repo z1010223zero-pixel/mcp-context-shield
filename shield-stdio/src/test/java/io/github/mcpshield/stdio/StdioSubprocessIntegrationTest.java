@@ -1665,37 +1665,124 @@ class StdioSubprocessIntegrationTest {
     }
 
     @Test
-    void cs009AliveNonConsumingUpstreamBoundedShutdownNeverBlocksOnStdinClose() throws Exception {
-        // Upstream stays alive and NEVER reads stdin; emits an oversized stdout frame to trigger shutdown
+    void cs009AliveNonConsumingUpstreamBoundedShutdownNeverBlocksOnStdinClose(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+        java.nio.file.Path readyFile = tempDir.resolve("cs009-upstream-ready.pid");
+        java.nio.file.Path triggerFile = tempDir.resolve("cs009-shutdown-trigger.flag");
+
+        // Upstream starts, writes its PID to readyFile, NEVER reads stdin, waits for independent triggerFile,
+        // emits an oversized stdout frame to trigger proxy shutdown, then stays alive sleeping 30s.
         String upPy = String.join("\n",
-                "import sys, time",
-                "sys.stdout.write('X' * 5000 + '\n')",
+                "import os, pathlib, sys, time",
+                "ready = pathlib.Path(sys.argv[1])",
+                "trigger = pathlib.Path(sys.argv[2])",
+                "ready.write_text(str(os.getpid()), encoding='utf-8')",
+                "deadline = time.monotonic() + 15.0",
+                "while not trigger.exists() and time.monotonic() < deadline:",
+                "    time.sleep(0.02)",
+                "sys.stdout.write('X' * 20000 + chr(10))",
                 "sys.stdout.flush()",
                 "time.sleep(30)"
         );
 
         java.io.PipedOutputStream clientWriteEnd = new java.io.PipedOutputStream();
-        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(clientWriteEnd);
+        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(clientWriteEnd, 65536);
         ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
         ByteArrayOutputStream proxyErr = new ByteArrayOutputStream();
+        java.util.concurrent.atomic.AtomicReference<Throwable> runnerError = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger exitCodeRef = new java.util.concurrent.atomic.AtomicInteger(Integer.MIN_VALUE);
 
-        long startMs = System.currentTimeMillis();
-        StdioProxyRunner runner = new StdioProxyRunner(baseConfig(), List.of("python3", "-u", "-c", upPy), 250L, 250L, 512, 256);
+        StdioProxyRunner runner = new StdioProxyRunner(
+                baseConfig(),
+                List.of("python3", "-u", "-c", upPy, readyFile.toString(), triggerFile.toString()),
+                250L, 250L, 16_384, 256
+        );
         Thread proxyThread = Thread.ofVirtual().start(() -> {
             try {
-                runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8));
-            } catch (Exception ignored) {
+                exitCodeRef.set(runner.run(clientIn, clientOut, new PrintStream(proxyErr, true, StandardCharsets.UTF_8)));
+            } catch (Throwable t) {
+                runnerError.set(t);
             }
         });
 
-        // Write a request while upstream ignores stdin
-        try (java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(clientWriteEnd, StandardCharsets.UTF_8))) {
-            w.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n");
-            w.flush();
-            proxyThread.join(4_000L);
+        // 1. Deterministically prove upstream started without syntax/startup errors and is alive
+        long readyDeadline = System.currentTimeMillis() + 5_000L;
+        while (!java.nio.file.Files.exists(readyFile) && System.currentTimeMillis() < readyDeadline) {
+            Thread.sleep(20L);
         }
+        assertTrue(java.nio.file.Files.exists(readyFile), "Upstream must signal readiness via PID file; stderr=" + proxyErr.toString(StandardCharsets.UTF_8));
+        long upstreamPid = Long.parseLong(java.nio.file.Files.readString(readyFile, StandardCharsets.UTF_8).trim());
+        ProcessHandle upstreamHandle = ProcessHandle.of(upstreamPid).orElseThrow(() -> new AssertionError("Upstream PID not found: " + upstreamPid));
+        assertTrue(upstreamHandle.isAlive(), "Upstream must be alive before backpressure phase");
 
-        long elapsedMs = System.currentTimeMillis() - startMs;
-        assertFalse(proxyThread.isAlive(), "Proxy must terminate within bounded time even when upstream ignores stdin (elapsed=" + elapsedMs + "ms)");
+        // 2. Flood >256 KB of valid JSON-RPC frames so upstream stdin pipe buffer fills and blocks proxy writer under upstreamWriteLock
+        java.util.concurrent.atomic.AtomicInteger writtenFrames = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicBoolean feederCompleted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        String padding = "P".repeat(4000);
+        Thread feeder = Thread.ofVirtual().start(() -> {
+            try (java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(clientWriteEnd, StandardCharsets.UTF_8))) {
+                // First frame is a tracked request id=1
+                w.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n");
+                w.flush();
+                writtenFrames.incrementAndGet();
+                // Subsequent notifications fill both client pipe and upstream OS stdin pipe buffer (~64KB)
+                for (int i = 0; i < 80; i++) {
+                    w.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"pad\":\"" + padding + "\"}}\n");
+                    w.flush();
+                    writtenFrames.incrementAndGet();
+                }
+                feederCompleted.set(true);
+            } catch (java.io.IOException ignored) {
+            }
+        });
+
+        // Wait until feeder has pushed enough frames to saturate the OS pipe buffer and is genuinely blocked by backpressure
+        long bpDeadline = System.currentTimeMillis() + 3_000L;
+        while (writtenFrames.get() < 16 && System.currentTimeMillis() < bpDeadline) {
+            Thread.sleep(20L);
+        }
+        Thread.sleep(150L);
+        assertTrue(upstreamHandle.isAlive(), "Upstream must still be alive while ignoring stdin");
+        assertFalse(feederCompleted.get(), "Feeder must be blocked by OS pipe backpressure (frames=" + writtenFrames.get() + ")");
+        assertTrue(proxyThread.isAlive(), "Proxy must still be running before independent shutdown trigger");
+
+        // 3. Independently trigger shutdown via oversized stdout frame while upstreamWriteLock is blocked on full stdin pipe
+        long shutdownStartMs = System.currentTimeMillis();
+        java.nio.file.Files.writeString(triggerFile, "go", StandardCharsets.UTF_8);
+
+        proxyThread.join(5_000L);
+        long shutdownElapsedMs = System.currentTimeMillis() - shutdownStartMs;
+        try {
+            clientWriteEnd.close();
+        } catch (java.io.IOException ignored) {
+        }
+        feeder.join(1_000L);
+
+        String errText = proxyErr.toString(StandardCharsets.UTF_8);
+        assertFalse(proxyThread.isAlive(), "Proxy must terminate within bounded time after trigger (elapsed=" + shutdownElapsedMs + "ms, stderr=" + errText + ")");
+        assertNull(runnerError.get(), "Runner must not throw uncaught exception: " + runnerError.get());
+        assertFalse(errText.contains("SyntaxError") || errText.contains("Traceback"), "Upstream Python script must not fail with syntax/runtime error: " + errText);
+
+        // 4. Verify upstream subprocess is actually terminated within bounded deadline (no orphan left alive)
+        long procExitDeadline = System.currentTimeMillis() + 2_000L;
+        while (upstreamHandle.isAlive() && System.currentTimeMillis() < procExitDeadline) {
+            Thread.sleep(20L);
+        }
+        assertFalse(upstreamHandle.isAlive(), "Non-consuming upstream subprocess must be terminated on bounded shutdown");
+
+        // 5. Verify tracked request id=1 received exact-once deterministic -32099 terminal error
+        ObjectMapper om = new ObjectMapper();
+        String outText = clientOut.toString(StandardCharsets.UTF_8);
+        int count1 = 0;
+        int code1 = 0;
+        for (String line : outText.split("\\R")) {
+            if (line.isBlank()) continue;
+            var node = om.readTree(line);
+            if (node.has("id") && node.get("id").isInt() && node.get("id").asInt() == 1) {
+                count1++;
+                code1 = node.path("error").path("code").asInt();
+            }
+        }
+        assertEquals(1, count1, "Tracked request id=1 must receive exact-once terminal error: " + outText);
+        assertEquals(-32099, code1, outText);
     }
 }

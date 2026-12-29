@@ -51,7 +51,20 @@ public final class FaultFixturesExportMain {
                 secrets.add(s);
             }
             item.put("raw_log", fc.rawLog());
+            String blindId = String.format("sample_%02d", i + 1);
+            digest.update(blindId.getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
             digest.update(fc.id().getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(Boolean.toString(fc.isNegativeControl()).getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(fc.expectedVerdict().getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(Integer.toString(fc.expectedRootCauseLine()).getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(String.join(",", fc.requiredEvidenceSubstrings()).getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(String.join(",", fc.injectedSecrets()).getBytes(StandardCharsets.UTF_8));
             digest.update((byte) 0);
             digest.update(fc.rawLog().getBytes(StandardCharsets.UTF_8));
             digest.update((byte) 0);

@@ -66,10 +66,36 @@ def sha256_file(path: Path) -> str:
 def compute_dataset_sha256(cases: list[dict[str, Any]]) -> str:
     h = hashlib.sha256()
     for item in cases:
-        h.update(str(item["case_id"]).encode("utf-8"))
+        raw_text = item["raw_log"] if "raw_log" in item else item["raw_text"]
+        parts = (
+            str(item["blind_id"]),
+            str(item["case_id"]),
+            "true" if bool(item["negative_control"]) else "false",
+            str(item["expected_verdict"]),
+            str(int(item["expected_line"])),
+            ",".join(str(x) for x in item.get("expected_keywords", [])),
+            ",".join(str(x) for x in item.get("synthetic_secrets", [])),
+            str(raw_text),
+        )
+        for p in parts:
+            h.update(p.encode("utf-8"))
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
+def compute_arms_sha256(rows: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for row in rows:
+        h.update(str(row["blind_id"]).encode("utf-8"))
         h.update(b"\x00")
-        h.update(str(item["raw_log"]).encode("utf-8"))
+        h.update(str(row["raw_text"]).encode("utf-8"))
         h.update(b"\x00")
+        for arm in ("shield", "trunc_3200", "trunc_6000"):
+            if arm in row and isinstance(row[arm], dict) and "text" in row[arm]:
+                h.update(arm.encode("utf-8"))
+                h.update(b"\x00")
+                h.update(str(row[arm]["text"]).encode("utf-8"))
+                h.update(b"\x00")
     return h.hexdigest()
 
 
@@ -447,6 +473,7 @@ def main() -> None:
         "python_version": platform.python_version(),
         "shield_jar_sha256": sha256_file(Path(args.shield_jar)),
         "dataset_sha256": dataset_sha256,
+        "arms_sha256": compute_arms_sha256(rows),
         "threshold_bytes": args.threshold_bytes,
         "discovered_tools": tools,
         "exit_codes": {"shield": shield_rc, "trunc_3200": trunc_3200_rc, "trunc_6000": trunc_6000_rc},

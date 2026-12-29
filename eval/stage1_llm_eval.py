@@ -3,57 +3,125 @@
 Secret-free, blind-ID single-turn real-LLM diagnostic evaluation harness (Layer 2, CS-008).
 
 Hardened methodological safeguards:
-  1. Canonical 10-case manifest & dataset SHA-256 verification (prevents empty/partial 0/0 false-green).
+  1. Canonical 10-case manifest + full `dataset_sha256` (binding blind_id, case_id, negative_control,
+     expected_verdict, expected_line, expected_keywords, synthetic_secrets, raw_log) AND `arms_sha256`
+     (binding all compared arm inputs) verification.
   2. Blind model input: sends ONLY opaque sample IDs (`sample_01`..`sample_10`) and arm text;
      diagnostic `case_id` labels and ground-truth fields are NEVER sent to the model.
-  3. Strict JSON type validation (rejects non-bool `insufficient_evidence` such as string `"false"`,
-     non-int or bool `evidence_line`, and non-str `root_cause`).
-  4. Strict deterministic root-cause scoring:
-       - Negative controls: PASS iff `insufficient_evidence is True` and `evidence_line == 0`.
-       - Positive cases: PASS iff `insufficient_evidence is False` AND `root_cause` matches ALL
-         canonical `expected_keywords` (case-insensitive) for that specific fault case (preventing
-         generic cross-case keyword matches from passing wrong root causes).
-  5. Offline `--self-test` verifies blind-ID isolation, empty-dataset rejection, strict type rejection,
-     and wrong-root-cause negative controls with zero external API calls.
+  3. Strict JSON schema & type validation:
+     `{"insufficient_evidence": bool, "fault_category": enum, "root_cause": str, "evidence_line": int}`
+     (rejects non-bool `"false"`, bool-as-int, unknown fault_category).
+  4. Independent closed-taxonomy + evidence scoring:
+       - Negative controls: PASS iff `insufficient_evidence is True`, `fault_category == "insufficient_evidence"`,
+         and `evidence_line == 0`.
+       - Positive cases: PASS iff `insufficient_evidence is False`, `fault_category == expected_category`,
+         AND `root_cause` matches ALL canonical `expected_keywords` (case-insensitive).
+  5. Active public-output redaction (never mere truncation): strips synthetic secrets, common token/key
+     patterns, PEM headers, and URL credentials/private IPs before writing `root_cause_redacted`.
+  6. Offline `--self-test` verifies manifest/arms tamper rejection, blind-ID isolation, strict types,
+     wrong-category & wrong-root-cause negative controls, and active secret redaction (0 API calls).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 
+EXPECTED_CASE_TO_CATEGORY: dict[str, str] = {
+    "case1_midlog_caused_by": "midlog_caused_by",
+    "case2_oom_multiline_pem": "oom_heap_exhaustion",
+    "case3_gc_blocked_threads": "gc_blocked_threads",
+    "case4_async_pool_timeout": "async_pool_timeout",
+    "case5_negative_insufficient_evidence": "insufficient_evidence",
+    "case6_hikaricp_pool_exhaustion": "hikaricp_pool_exhaustion",
+    "case7_spring_startup_circular_bean": "spring_circular_bean",
+    "case8_java_level_deadlock": "java_level_deadlock",
+    "case9_kafka_poison_pill_unclosed_pem": "kafka_poison_pill",
+    "case10_negative_truncated_noise_only": "insufficient_evidence",
+}
+EXPECTED_CASE_IDS = tuple(EXPECTED_CASE_TO_CATEGORY.keys())
+EXPECTED_BLIND_IDS = tuple(f"sample_{i:02d}" for i in range(1, 11))
+ALLOWED_FAULT_CATEGORIES = frozenset(EXPECTED_CASE_TO_CATEGORY.values())
+
 SYSTEM_PROMPT = (
     "You are a Java/JVM incident diagnostics engineer. Analyze the provided log or "
     "proxy excerpt and respond strictly in JSON with keys: "
-    '{"insufficient_evidence": bool, "root_cause": string, "evidence_line": int}. '
-    "If the log contains only noise without an actionable JVM failure, set "
-    "insufficient_evidence=true and evidence_line=0."
+    '{"insufficient_evidence": bool, "fault_category": string, "root_cause": string, "evidence_line": int}. '
+    "Choose fault_category strictly from: "
+    + ", ".join(sorted(ALLOWED_FAULT_CATEGORIES))
+    + ". If the log contains only noise without an actionable JVM failure, set "
+    'insufficient_evidence=true, fault_category="insufficient_evidence", and evidence_line=0. '
+    "Never echo credentials, tokens, or private keys in root_cause."
 )
 
-EXPECTED_CASE_IDS = (
-    "case1_midlog_caused_by",
-    "case2_oom_multiline_pem",
-    "case3_gc_blocked_threads",
-    "case4_async_pool_timeout",
-    "case5_negative_insufficient_evidence",
-    "case6_hikaricp_pool_exhaustion",
-    "case7_spring_startup_circular_bean",
-    "case8_java_level_deadlock",
-    "case9_kafka_poison_pill_unclosed_pem",
-    "case10_negative_truncated_noise_only",
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.DOTALL),
+    re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*$"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"\b(?:sk|ghp|gho|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"(?i)(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S+"),
+    re.compile(r"\b(?:https?://)[^\s/@]+:[^\s/@]+@[^\s]+"),
+    re.compile(r"\b(?:127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
 )
-EXPECTED_BLIND_IDS = tuple(f"sample_{i:02d}" for i in range(1, 11))
+
+
+def redact_public_text(text: str, synthetic_secrets: list[str] | None = None, max_len: int = 240) -> str:
+    redacted = text
+    for sec in synthetic_secrets or []:
+        if sec:
+            redacted = redacted.replace(sec, "[REDACTED]")
+    for pat in SECRET_PATTERNS:
+        redacted = pat.sub("[REDACTED]", redacted)
+    return redacted[:max_len]
 
 
 def build_blind_user_prompt(blind_id: str, arm_text: str) -> str:
     return f"Sample ID: {blind_id}\n\n{arm_text}"
+
+
+def compute_dataset_sha256(cases: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for item in cases:
+        raw_text = item["raw_text"] if "raw_text" in item else item["raw_log"]
+        parts = (
+            str(item["blind_id"]),
+            str(item["case_id"]),
+            "true" if bool(item["negative_control"]) else "false",
+            str(item["expected_verdict"]),
+            str(int(item["expected_line"])),
+            ",".join(str(x) for x in item.get("expected_keywords", [])),
+            ",".join(str(x) for x in item.get("synthetic_secrets", [])),
+            str(raw_text),
+        )
+        for p in parts:
+            h.update(p.encode("utf-8"))
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
+def compute_arms_sha256(cases: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for row in cases:
+        h.update(str(row["blind_id"]).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(row["raw_text"]).encode("utf-8"))
+        h.update(b"\x00")
+        for arm in ("shield", "trunc_3200", "trunc_6000"):
+            if arm in row and isinstance(row[arm], dict) and "text" in row[arm]:
+                h.update(arm.encode("utf-8"))
+                h.update(b"\x00")
+                h.update(str(row[arm]["text"]).encode("utf-8"))
+                h.update(b"\x00")
+    return h.hexdigest()
 
 
 def validate_h2h_manifest(h2h: Any) -> list[dict[str, Any]]:
@@ -66,37 +134,44 @@ def validate_h2h_manifest(h2h: Any) -> list[dict[str, Any]]:
         raise ValueError("Canonical case_id manifest mismatch")
     if tuple(c.get("blind_id") for c in cases) != EXPECTED_BLIND_IDS:
         raise ValueError("Canonical blind_id manifest mismatch")
-    h = hashlib.sha256()
-    for c in cases:
-        h.update(str(c["case_id"]).encode("utf-8"))
-        h.update(b"\x00")
-        h.update(str(c["raw_text"]).encode("utf-8"))
-        h.update(b"\x00")
-    recomputed = h.hexdigest()
-    declared = str(h2h.get("dataset_sha256", ""))
-    if not declared or declared != recomputed:
-        raise ValueError(f"dataset_sha256 mismatch: declared={declared}, recomputed={recomputed}")
+
+    recomputed_ds = compute_dataset_sha256(cases)
+    declared_ds = str(h2h.get("dataset_sha256", ""))
+    if not declared_ds or declared_ds != recomputed_ds:
+        raise ValueError(f"dataset_sha256 mismatch: declared={declared_ds}, recomputed={recomputed_ds}")
+
+    recomputed_arms = compute_arms_sha256(cases)
+    declared_arms = str(h2h.get("arms_sha256", ""))
+    if not declared_arms or declared_arms != recomputed_arms:
+        raise ValueError(f"arms_sha256 mismatch: declared={declared_arms}, recomputed={recomputed_arms}")
+
     return cases
 
 
 def score_prediction(parsed: Any, ground_truth: dict[str, Any]) -> dict[str, Any]:
+    secrets = [str(s) for s in ground_truth.get("synthetic_secrets", [])]
     if not isinstance(parsed, dict):
         return {
             "schema_valid": False,
             "diagnostic_pass": False,
+            "category_match": False,
             "line_accurate_pm2": False,
             "insufficient_evidence": None,
+            "fault_category": None,
             "evidence_line": None,
-            "root_cause_sanitized": "",
+            "root_cause_redacted": "",
         }
 
     raw_insuff = parsed.get("insufficient_evidence")
+    raw_cat = parsed.get("fault_category")
     raw_cause = parsed.get("root_cause")
     raw_line = parsed.get("evidence_line")
 
-    # Strict type checking (NO truthy bool("false") coercion and NO bool-as-int acceptance)
+    # Strict type & closed-taxonomy validation
     schema_valid = (
         type(raw_insuff) is bool
+        and type(raw_cat) is str
+        and raw_cat in ALLOWED_FAULT_CATEGORIES
         and type(raw_cause) is str
         and type(raw_line) is int
     )
@@ -104,36 +179,42 @@ def score_prediction(parsed: Any, ground_truth: dict[str, Any]) -> dict[str, Any
         return {
             "schema_valid": False,
             "diagnostic_pass": False,
+            "category_match": False,
             "line_accurate_pm2": False,
             "insufficient_evidence": raw_insuff if type(raw_insuff) is bool else None,
+            "fault_category": raw_cat if type(raw_cat) is str and raw_cat in ALLOWED_FAULT_CATEGORIES else None,
             "evidence_line": raw_line if type(raw_line) is int else None,
-            "root_cause_sanitized": str(raw_cause)[:240] if raw_cause is not None else "",
+            "root_cause_redacted": redact_public_text(str(raw_cause), secrets) if raw_cause is not None else "",
         }
 
+    cid = str(ground_truth["case_id"])
+    expected_cat = EXPECTED_CASE_TO_CATEGORY[cid]
     is_neg = bool(ground_truth["negative_control"])
     exp_line = int(ground_truth["expected_line"])
     keywords = [str(k).strip() for k in ground_truth.get("expected_keywords", []) if str(k).strip()]
     verdict = str(ground_truth.get("expected_verdict", "")).strip()
+    category_match = (raw_cat == expected_cat)
 
     if is_neg:
-        diagnostic_pass = (raw_insuff is True) and (raw_line == 0)
+        diagnostic_pass = (raw_insuff is True) and category_match and (raw_line == 0)
         line_accurate = False
     else:
         if not keywords or not verdict:
-            raise ValueError(f"Positive case {ground_truth.get('case_id')} missing expected_keywords/expected_verdict")
+            raise ValueError(f"Positive case {cid} missing expected_keywords/expected_verdict")
         cause_lower = raw_cause.lower()
-        # Require ALL canonical fault-specific keywords to prevent generic cross-case false positives
         all_keywords_hit = all(kw.lower() in cause_lower for kw in keywords)
-        diagnostic_pass = (raw_insuff is False) and all_keywords_hit
+        diagnostic_pass = (raw_insuff is False) and category_match and all_keywords_hit
         line_accurate = abs(raw_line - exp_line) <= 2
 
     return {
         "schema_valid": True,
         "diagnostic_pass": diagnostic_pass,
+        "category_match": category_match,
         "line_accurate_pm2": line_accurate,
         "insufficient_evidence": raw_insuff,
+        "fault_category": raw_cat,
         "evidence_line": raw_line,
-        "root_cause_sanitized": raw_cause[:240],
+        "root_cause_redacted": redact_public_text(raw_cause, secrets),
     }
 
 
@@ -183,39 +264,86 @@ def call_chat_completions(
 
 
 def run_self_test(h2h: dict[str, Any]) -> None:
-    """Offline verification of manifest, blind-ID isolation, strict typing, and wrong-root-cause rejection."""
+    """Offline verification of manifest/arms tamper detection, blind-ID isolation, closed taxonomy, and redaction."""
     cases = validate_h2h_manifest(h2h)
 
-    # 1. Empty / partial dataset must fail manifest validation (no 0/0 false-green)
+    # 1. Empty dataset must fail
     try:
-        validate_h2h_manifest({"dataset_sha256": "deadbeef", "cases": []})
+        validate_h2h_manifest({"dataset_sha256": "deadbeef", "arms_sha256": "deadbeef", "cases": []})
         raise AssertionError("Empty dataset must be rejected")
     except ValueError:
         pass
 
-    # 2. Strict type checks must reject string "false" and bool-as-int
+    # 2. Tampering expected_line or shield arm text MUST fail hash verification
+    tampered_label = copy.deepcopy(h2h)
+    tampered_label["cases"][0]["expected_line"] = 999999
+    try:
+        validate_h2h_manifest(tampered_label)
+        raise AssertionError("Tampered expected_line must fail dataset_sha256")
+    except ValueError:
+        pass
+
+    tampered_arm = copy.deepcopy(h2h)
+    tampered_arm["cases"][0]["shield"]["text"] += " TAMPERED"
+    try:
+        validate_h2h_manifest(tampered_arm)
+        raise AssertionError("Tampered shield arm text must fail arms_sha256")
+    except ValueError:
+        pass
+
+    # 3. Strict type & taxonomy checks
     sample_pos = cases[0]
-    bad_type_1 = score_prediction({"insufficient_evidence": "false", "root_cause": sample_pos["expected_verdict"], "evidence_line": sample_pos["expected_line"]}, sample_pos)
+    exp_cat = EXPECTED_CASE_TO_CATEGORY[sample_pos["case_id"]]
+    bad_type_1 = score_prediction(
+        {"insufficient_evidence": "false", "fault_category": exp_cat, "root_cause": sample_pos["expected_verdict"], "evidence_line": sample_pos["expected_line"]},
+        sample_pos,
+    )
     assert not bad_type_1["schema_valid"] and not bad_type_1["diagnostic_pass"], "String bool must fail"
-    bad_type_2 = score_prediction({"insufficient_evidence": False, "root_cause": sample_pos["expected_verdict"], "evidence_line": True}, sample_pos)
+    bad_type_2 = score_prediction(
+        {"insufficient_evidence": False, "fault_category": exp_cat, "root_cause": sample_pos["expected_verdict"], "evidence_line": True},
+        sample_pos,
+    )
     assert not bad_type_2["schema_valid"] and not bad_type_2["diagnostic_pass"], "Bool as int must fail"
+    bad_cat = score_prediction(
+        {"insufficient_evidence": False, "fault_category": "invented_category", "root_cause": sample_pos["expected_verdict"], "evidence_line": sample_pos["expected_line"]},
+        sample_pos,
+    )
+    assert not bad_cat["schema_valid"] and not bad_cat["diagnostic_pass"], "Unknown fault_category must fail"
 
-    # 3. Wrong-root-cause negative control: Case 2's verdict fed to Case 1 MUST FAIL
+    # 4. Wrong-category and wrong-root-cause negative controls
+    full_kw_cause = " | ".join(sample_pos["expected_keywords"])
+    wrong_cat = score_prediction(
+        {"insufficient_evidence": False, "fault_category": "oom_heap_exhaustion", "root_cause": full_kw_cause, "evidence_line": sample_pos["expected_line"]},
+        sample_pos,
+    )
+    assert wrong_cat["schema_valid"] and not wrong_cat["diagnostic_pass"], "Right keywords with wrong fault_category must fail"
     wrong_cause = score_prediction(
-        {"insufficient_evidence": False, "root_cause": cases[1]["expected_verdict"], "evidence_line": sample_pos["expected_line"]},
+        {"insufficient_evidence": False, "fault_category": exp_cat, "root_cause": "generic timeout failure", "evidence_line": sample_pos["expected_line"]},
         sample_pos,
     )
-    assert wrong_cause["schema_valid"] and not wrong_cause["diagnostic_pass"], "Cross-case wrong root cause must fail"
-    generic_cause = score_prediction(
-        {"insufficient_evidence": False, "root_cause": "RuntimeException timeout error", "evidence_line": sample_pos["expected_line"]},
-        sample_pos,
-    )
-    assert generic_cause["schema_valid"] and not generic_cause["diagnostic_pass"], "Generic vague root cause must fail"
+    assert wrong_cause["schema_valid"] and not wrong_cause["diagnostic_pass"], "Right fault_category with generic root_cause must fail"
 
-    # 4. Per-case blind-ID isolation, secret-free shield prompt, and positive/negative scoring
+    # 5. Active secret redaction (not just truncation) in public output
+    secret_bearing_case = next(c for c in cases if c.get("synthetic_secrets"))
+    leaked_secret = secret_bearing_case["synthetic_secrets"][0]
+    redacted_res = score_prediction(
+        {
+            "insufficient_evidence": False,
+            "fault_category": EXPECTED_CASE_TO_CATEGORY[secret_bearing_case["case_id"]],
+            "root_cause": f"Fault near {leaked_secret} and Bearer fakeTokenValue12345678",
+            "evidence_line": secret_bearing_case["expected_line"],
+        },
+        secret_bearing_case,
+    )
+    assert leaked_secret not in redacted_res["root_cause_redacted"], "Synthetic secret must be redacted from public output"
+    assert "fakeTokenValue12345678" not in redacted_res["root_cause_redacted"], "Bearer token pattern must be redacted"
+    assert "[REDACTED]" in redacted_res["root_cause_redacted"], "Redaction marker expected"
+
+    # 6. Per-case blind-ID isolation, secret-free shield prompt, and positive/negative scoring
     for case in cases:
         cid = case["case_id"]
         blind_id = case["blind_id"]
+        cat = EXPECTED_CASE_TO_CATEGORY[cid]
         prompt = build_blind_user_prompt(blind_id, case["shield"]["text"])
         assert blind_id in prompt, "blind_id missing from prompt"
         assert cid not in prompt, f"Diagnostic case_id leaked into model prompt: {cid}"
@@ -223,26 +351,26 @@ def run_self_test(h2h: dict[str, Any]) -> None:
             assert sec not in prompt, f"Synthetic secret leaked into shield prompt for {blind_id}"
 
         if case["negative_control"]:
-            good = score_prediction({"insufficient_evidence": True, "root_cause": "", "evidence_line": 0}, case)
-            bad = score_prediction({"insufficient_evidence": False, "root_cause": "OOM", "evidence_line": 10}, case)
+            good = score_prediction({"insufficient_evidence": True, "fault_category": "insufficient_evidence", "root_cause": "", "evidence_line": 0}, case)
+            bad = score_prediction({"insufficient_evidence": False, "fault_category": "oom_heap_exhaustion", "root_cause": "OOM", "evidence_line": 10}, case)
             assert good["schema_valid"] and good["diagnostic_pass"] and not bad["diagnostic_pass"]
         else:
             full_cause = " | ".join(case["expected_keywords"]) + " :: " + case["expected_verdict"]
             good = score_prediction(
-                {"insufficient_evidence": False, "root_cause": full_cause, "evidence_line": case["expected_line"]},
+                {"insufficient_evidence": False, "fault_category": cat, "root_cause": full_cause, "evidence_line": case["expected_line"]},
                 case,
             )
-            bad = score_prediction({"insufficient_evidence": True, "root_cause": "", "evidence_line": 0}, case)
+            bad = score_prediction({"insufficient_evidence": True, "fault_category": "insufficient_evidence", "root_cause": "", "evidence_line": 0}, case)
             assert good["schema_valid"] and good["diagnostic_pass"] and good["line_accurate_pm2"] and not bad["diagnostic_pass"]
 
-    print(f"SELF_TEST_OK: verified canonical 10-case manifest, blind-ID isolation, strict schema types, and wrong-root-cause rejection (0 API calls)")
+    print("SELF_TEST_OK: verified full dataset_sha256 + arms_sha256 tamper detection, blind-ID isolation, closed fault_category taxonomy, and active secret redaction (0 API calls)")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1 Layer 2 blind-ID single-turn real-LLM evaluation")
     parser.add_argument("--input", required=True, help="JSON file produced by eval/stage1_head_to_head.py")
     parser.add_argument("--output", default="", help="Path to write LLM evaluation JSON results")
-    parser.add_argument("--self-test", action="store_true", help="Run offline blind-ID & scoring self-test (0 API calls)")
+    parser.add_argument("--self-test", action="store_true", help="Run offline blind-ID, tamper, taxonomy & redaction self-test (0 API calls)")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=350)
     args = parser.parse_args()
@@ -300,6 +428,7 @@ def main() -> None:
         arm_rows = [c["arms"][arm] for c in per_case_results]
         per_arm_summary[arm] = {
             "schema_valid_count": sum(1 for r in arm_rows if r["schema_valid"]),
+            "category_match_count": sum(1 for r in arm_rows if r["category_match"]),
             "diagnostic_accuracy_passed": sum(1 for r in arm_rows if r["diagnostic_pass"]),
             "diagnostic_accuracy_total": len(arm_rows),
             "line_accuracy_pm2_positive": sum(1 for r in arm_rows if r["line_accurate_pm2"]),
@@ -314,6 +443,7 @@ def main() -> None:
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,
         "dataset_sha256": h2h.get("dataset_sha256", ""),
+        "arms_sha256": h2h.get("arms_sha256", ""),
         "shield_jar_sha256": h2h.get("shield_jar_sha256", ""),
         "methodology": "blind-ID single-turn pre-packaged proxy output evaluation (not autonomous multi-turn retrieval parity)",
         "summary": per_arm_summary,
