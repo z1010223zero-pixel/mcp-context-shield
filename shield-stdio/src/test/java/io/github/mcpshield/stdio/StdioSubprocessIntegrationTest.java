@@ -355,8 +355,9 @@ class StdioSubprocessIntegrationTest {
     @Timeout(value = 8, unit = TimeUnit.SECONDS)
     void cs002StubbornUpstreamIgnoringStdinEofAndSigtermIsTerminatedWithinBoundedTime() throws Exception {
         String stubbornServerPy = """
-                import sys, time, signal
+                import sys, time, signal, os
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                print("stubborn_pid=" + str(os.getpid()), file=sys.stderr, flush=True)
                 # Read stdin until EOF, then refuse to exit
                 sys.stdin.read()
                 time.sleep(60)
@@ -374,7 +375,15 @@ class StdioSubprocessIntegrationTest {
         assertNotEquals(0, exitCode);
         assertTrue(elapsedMs < 4_000L, "Bounded shutdown took too long: " + elapsedMs + "ms");
         String errText = proxyErr.toString(StandardCharsets.UTF_8);
-        assertTrue(errText.contains("destroyForcibly()"));
+        assertTrue(errText.contains("sending destroy()"));
+        if (ProcessHandle.current().supportsNormalTermination()) {
+            assertTrue(errText.contains("destroyForcibly()"));
+        } else {
+            // Windows destroy() already terminates forcibly. Check the actual child.
+            String pidLine = errText.lines().filter(s -> s.contains("stubborn_pid=")).findFirst().orElseThrow();
+            long pid = Long.parseLong(pidLine.substring(pidLine.indexOf("stubborn_pid=") + "stubborn_pid=".length()));
+            assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+        }
     }
 
     @Test
@@ -1061,9 +1070,14 @@ class StdioSubprocessIntegrationTest {
 
         // 2. Unterminated stderr flood without newline hits bounded drain cap cleanly without hanging
         String floodServerPy = """
-                import sys, json
-                sys.stderr.write("FLOOD Bearer DUMMY_FLOOD_SECRET_001 " + ("f" * 25000))
-                sys.stderr.flush()
+                import sys, json, errno
+                try:
+                    sys.stderr.write("FLOOD Bearer DUMMY_FLOOD_SECRET_001 " + ("f" * 25000))
+                    sys.stderr.flush()
+                except OSError as e:
+                    # Windows can close the pipe at the drain cap before write finishes.
+                    if sys.platform != "win32" or e.errno not in (errno.EPIPE, errno.EINVAL):
+                        raise
                 for line in sys.stdin:
                     line = line.strip()
                     if not line:
