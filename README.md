@@ -42,6 +42,7 @@ java -jar shield-stdio/target/shield-stdio-0.1.0-SNAPSHOT.jar stats --stats-log 
 
 ## Documentation
 - Architecture & tech choices: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [Compressor tuning and evidence verification](docs/COMPRESSOR_TUNING.md)
 - Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 - Acceptance criteria: [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)
 - Stage 1 real-client validation guide: [docs/CLIENT_VALIDATION.md](docs/CLIENT_VALIDATION.md)

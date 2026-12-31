@@ -1,8 +1,10 @@
 package io.github.mcpshield.core;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -12,6 +14,84 @@ class JvmLogCompressorTest {
     private JvmLogCompressor.CompressionOutput summarize(String input) {
         var red = new RedactionEngine().redactText(input);
         return compressor.compress(red.redactedText(), "fixed", red.redactionCount(), "read", "search");
+    }
+
+    // Exercise the production ordering. Read the store directly, before any virtual-tool egress scrub.
+    private String checkEvidence(String input, List<String> anchors, String... secrets) throws Exception {
+        var config = new ShieldConfig(true, false, 1, Set.of(), Set.of(), Set.of("logs"),
+                "shield_", 60, 65536, List.of("com.erp."), null);
+        var store = new EvidenceStore(60, 65536);
+        var handler = new McpProtocolHandler(config, new RedactionEngine(), store, compressor,
+                new StatsLogger(null), "session", "upstream");
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+                """);
+        handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"logs","inputSchema":{"type":"object"}}]}}
+                """);
+        handler.onClientMessage("""
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"logs","arguments":{}}}
+                """);
+        var mapper = new ObjectMapper();
+        var response = handler.onUpstreamMessage("""
+                {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":%s}]}}
+                """.formatted(mapper.writeValueAsString(input)));
+        String summary = mapper.readTree(response.respondToClient()).at("/result/content/0/text").asText();
+        String handle = summary.lines().filter(line -> line.startsWith("handle_id: "))
+                .findFirst().orElseThrow().substring("handle_id: ".length());
+        var chunk = store.readChunk("session", "upstream", handle, 1, 200);
+        assertEquals(EvidenceStore.Status.OK, chunk.status());
+        assertEquals(input.split("\n", -1).length, chunk.totalLines());
+        for (String secret : secrets) {
+            assertAll(() -> assertFalse(summary.contains(secret), "Secret in summary"),
+                    () -> assertFalse(chunk.content().contains(secret), "Secret in stored chunk"));
+        }
+        // Strict egress can remove the space before an already masked Authorization value.
+        assertEquals(anchors, summary.lines().filter(line -> line.matches("L\\d+: .*"))
+                .map(line -> line.replace("Authorization:[", "Authorization: [")).toList());
+        assertTrue(chunk.content().lines().toList().containsAll(anchors), chunk.content());
+        return chunk.content();
+    }
+
+    @Test
+    void springChainScrubsBearerBeforeDetectingJvmSignals() throws Exception {
+        checkEvidence("""
+                APPLICATION FAILED TO START
+                BeanCreationException: Authorization: Bearer T9AlphaOutOfMemoryError
+                Caused by: java.io.IOException: Authorization: Bearer T9BetaMetaspace
+                """, List.of(
+                "L1: APPLICATION FAILED TO START",
+                "L2: BeanCreationException: Authorization: [REDACTED:HTTP_SECRET_HEADER]",
+                "L3: Caused by: java.io.IOException: Authorization: [REDACTED:HTTP_SECRET_HEADER]"),
+                "T9Alpha", "T9Beta", "OutOfMemoryError", "Metaspace", "has_jvm_signal=true");
+    }
+
+    @Test
+    void springFailureScrubsBothJdbcCredentials() throws Exception {
+        checkEvidence("""
+                starting
+                APPLICATION FAILED TO START
+                Description: jdbc:postgresql://T9Login:T9Pass@host/db
+                """, List.of("L2: APPLICATION FAILED TO START",
+                "L3: Description: jdbc:postgresql://[REDACTED:JDBC_URL_CREDENTIAL]@host/db"),
+                "T9Login", "T9Pass");
+    }
+
+    @Test
+    void pemBetweenOomAndSpikeCannotContributeFaultEvidence() throws Exception {
+        String chunk = checkEvidence("""
+                java.lang.OutOfMemoryError: Java heap space
+                -----BEGIN PRIVATE KEY-----
+                T9PemFirst GC(9) Pause Full 9999ms
+                T9PemSecond BeanCreationException
+                -----END PRIVATE KEY-----
+                GC(4) Pause Young 701ms
+                """, List.of("L1: java.lang.OutOfMemoryError: Java heap space",
+                "L6: GC(4) Pause Young 701ms"), "T9PemFirst", "T9PemSecond", "9999ms", "BeanCreationException");
+        var lines = chunk.lines().toList();
+        for (int i = 1; i <= 4; i++) {
+            assertEquals("L" + (i + 1) + ": [REDACTED:PRIVATE_KEY:LINE_" + i + "]", lines.get(i));
+        }
     }
 
     @Test
