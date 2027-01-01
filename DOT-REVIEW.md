@@ -234,3 +234,13 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **#1–6全部CLOSED**，CS001–007/009/010按原限定VERIFIED；未新建Issue，未批准发布或更大范围。
 
 本轮仅维护独立审计文档及授权Issue。
+
+
+## 审核记录 021 · 2027-01-01（UTC+8） — Stage 2 JVM extractors
+
+审核对象：main `79fad7c1d3bb08005aa235544b57cc0fb0d9207a`（相对 `3b222d9dc5c9920a9de1c57b6478dc357ef5c368` 向前2、落后0，5文件）；独立模型 GPT-6.2 Astra Ultra。 [CI 53063815443/job164314917616](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53063815443/job/164314917616) Temurin21，core40+stdio26+eval2=68/68，零失败/跳过，21/21 stdio子进程、5个新增压缩器测试、4个Stage2合成样本均通过。新增样本含3个正例/1个不足证据负例；测试检验 exact redacted L-anchor/实际缓存片段、模拟凭据检索0命中、含1–2次固定规则盲取片段的估算Token节省≥90%。四例使用同一前后各300行低暂停噪声构造（FaultFixtures:36–78、ComparativeEvalTest:141–195），不代表一般生产分布。Python Stage1仍10/10、p95 195.56ms、进程组clean、0 API；非四个新样本的真实模型盲测。未独立执行仓库代码或第三方客户端；以下为静态复核和合成反例设计。
+
+- **CS-011 P1 OPEN — bounded summary.** JvmLogCompressor:96–132,153–178 新增分类锚点保存全部匹配并以完整行输出，而 McpProtocolHandler:972–991 无独立摘要预算；ShieldConfig:21–45 输入触发阈值/缓存容量不等于输出预算，StdioProxyRunner:324–340,550–554 输入有界读取不限制返回摘要。密集重复故障证据或长行可使编号摘要比源文本更长，违反压缩目标；这是静态设计风险，并非已观察到生产事故。现有密集测试只覆盖最长8个GC暂停（JvmLogCompressorTest:36–46）。要求显式 UTF-8 总预算，确定性去重/计数、优先关键证据、标明省略、可核行锚点；覆盖大量重复、独特长行、缓存不可用、拒绝/降级时不宣称可读句柄。确保完整性限制与压缩目标可同时验收。
+- **CS-012 P2 OPEN — startup evidence attribution.** JvmLogCompressor:95–132,354–375 用全局 startup/rootCause/oom 处理整个输入，后续不同事件的 Caused by 可影响较早启动事件的证据不足判断；反向也可覆盖先前有效根因。TRUNCATED:51–52,98 将任意异常正文中的 truncated 字样视作截断，不能可靠区分真实缺失。按事件/因果链边界保守归属，不能合并无关证据；测试单链正控、跨事件正反排序、真实截断与异常正文中的同名词，明确未知而非推断根因。没有实测误诊。
+- **CS-013 P2 OPEN — GC duration attribution.** JvmLogCompressor:40–43,139–150 取事件名称之后首个时长，而非格式确定的事件总时长。包含多个时长的 legacy GC 嵌套记录可因子阶段时长较短而漏掉实际超过500ms的整次暂停，并影响top8排序。仅支持可判定格式并记录精确来源，不能确定则标 unknown；加入外层/子阶段时长不同的正负例、边界500/500.001ms与排序、真实旧版和新版HotSpot文本。无独立执行证明。
+- **CS-008 PARTIAL**：Stage2新增离线证据回收/预算断言为实际改善，不能替代同任务同预算三臂真实盲测、真实第三方Modern客户端及各轮次usage覆盖。CS001–007/009/010与#1–6维持原限定VERIFIED/CLOSED；本轮未新增或重开Issue。
