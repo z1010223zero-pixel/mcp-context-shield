@@ -339,7 +339,12 @@ public final class EvidenceStore {
                 boolean hit;
                 if (compiled != null) {
                     BudgetedCharSequence budgeted = new BudgetedCharSequence(line, remainingSteps, deadlineNanos);
-                    hit = compiled.matcher(budgeted).find();
+                    try {
+                        hit = compiled.matcher(budgeted).find();
+                    } catch (StackOverflowError exhausted) {
+                        // Recursive regex nodes can exhaust the JVM stack before the next step check.
+                        throw new BudgetExceededException("regex stack exhausted");
+                    }
                 } else {
                     long cost = Math.max(1L, line.length());
                     remainingSteps[0] -= cost;
