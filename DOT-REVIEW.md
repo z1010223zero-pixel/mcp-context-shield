@@ -368,3 +368,13 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS017原链统计问题仍OPEN（核心压缩器无改动）；CS008固定语料离线门槛VERIFIED、整体PARTIAL，同预算三臂盲测、完整usage与成熟第三方Modern客户端尚待验收。其余CS及#1–6限定状态不变。暂无本差异新增确定P1/P2；旧preview仍2361fbd，资产摘要未变，不含本次修复。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 033 · 2027-01-02（UTC+8） — Exception span counting regression
+
+审核对象：main `db20e15afe24cc65d5f43f8a2287cdbd4d7aa13d`（相对032向前2、落后0，3文件）。独立模型 GPT-6.2 Astra Ultra。[CI53198472355/job164739885781](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53198472355/job/164739885781) Temurin21，177/177（133+42+2），零失败/错误/跳过；SearchAndExtractorAdversarialTest 13/13（新增1），打包成功。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10固定召回、0工具错误/合成泄漏、143298→11214估算、p95 367.0ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API；Stage2 8/8、40/40固定锚、112097→3629估算96.76%。这里引用公开CI而非作者另次本地p95。
+
+- **CS-017 P2 VERIFIED（原第9异常链统计范围）**：JvmLogCompressor:971–1008,1011–1017,1044–1067 将有界span扫描、因果/业务帧标志、JVM_SIGNAL统计与8条渲染上限解耦，结束统一i=j，超展示上限的嵌套链不再被分成多个遗漏。SearchAndExtractorAdversarialTest:220–281以同一8192字节预算、8条前导链和第9条简单/含双Caused by及业务帧/仅Suppressed三个合成控制验证：均恰好遗漏1、显示第8不显示第9、L1与L22及合成handle保留，因果/业务标志分别false/true/false，并检验nested摘要标志为true。原有限验收通过；不是对所有异常方言、任意混合日志、单独hasJvmSignal正控或实际句柄取回的全面验收。未独立执行源码。
+- CS-016 tracker同步为限定VERIFIED，与030一致。CS008固定语料离线门槛VERIFIED、整体PARTIAL，同预算真实三臂盲测、完整usage与成熟第三方Modern客户端待验；#1–6原结案无需操作。本diff暂无新增确定P1/P2。旧preview tag仍2361fbd、资产摘要未变，不含此修复。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
