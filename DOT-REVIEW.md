@@ -334,3 +334,14 @@ CS011/014/015及#1–6原限定验收保留，无新增确定生产P1/P2。现�
 - **CS-016 P2 OPEN — consistent integer normalization for evidence search.** McpProtocolHandler:1124–1127 对搜索的context_lines、max_matches仍直接窄化整型，:1167–1179公开schema为integer；EvidenceStore:319–322,351–363在此之后才限幅。合法超int范围的正整数可在窄化时回绕，返回数/上下文方向与已修复read_chunk不一致。明确输入范围、在窄化前统一饱和或显式拒绝，并用合成多匹配且按原行编号的证据验证上下界、超int及默认值。静态推导、未执行该负例；既有残余正确性边界，不证明泄漏或突破搜索工作预算，不据此重开#2。
 
 CS008固定语料离线门槛仍VERIFIED、整体PARTIAL，真实同预算三臂、完整usage及成熟外部Modern客户端待验；CS011/014/015与#1–6原限定状态不变。旧[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍2361fbd，不含本轮改进。仅维护审计文档，未运行源码/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 030 · 2027-01-02（UTC+8） — Evidence-search integer normalization
+
+审核对象：main `23389fac0c2dfa5b3c3fef81eb7b20d4099b21b8`（相对029向前2、落后0，4文件）。独立模型 GPT-6.2 Astra Ultra。[CI53168815368/job164645955793](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53168815368/job/164645955793) Temurin21，115 core+33 stdio+2 eval=150/150，零失败/错误/跳过；新增对抗测试1项（该类21/21），打包成功。构建JAR Shield-only smoke 10/10需分页且通过、28/28抽查目标行、10/10固定召回、0工具错误/合成泄漏、估算143298→11214、p95 355.89ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API，Stage2 8/8、40/40固定合成锚、112097→3629估算96.76%。
+
+- **CS-016 P2 VERIFIED（原整数回绕验收）**：McpProtocolHandler:1081–1088,1095–1096,1124–1127 共用窄化前按符号饱和；EvidenceStore:321–322,351–363 限制上下文0..5、返回条数1..50及原始1基行号；Handler:1160–1161,1177–1178 明确公开schema边界。ProtocolAndRedactionAdversarialTest:127–180 用真实JSON调用本地handler并断言不转发，60个合成命中，默认返回15及首个L5–9、下界1及仅L7、上界50及L2–12，覆盖正负超int与回绕值。原问题限定通过，不是全部数值编码、每个snippet或外部客户端的全面验收；不改变#2既有结案。
+- README:92 与stderr实际停止转发、继续丢弃直至EOF的行为一致，明确总I/O不受此限制、普通日志不会恢复。
+- CS008固定语料离线门槛继续VERIFIED、整体PARTIAL；本次仅同步tracker，未补同预算盲测三臂、完整usage及成熟第三方Modern客户端。无本差异新增确定P1/P2，CS001–007/009–016及#1–6原限定状态保留。旧[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍2361fbd，不含本轮修复。
+
+仅维护审计文档，未运行源码/API、触发CI、修改main/Issue/release。
