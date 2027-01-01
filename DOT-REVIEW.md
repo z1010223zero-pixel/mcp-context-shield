@@ -323,3 +323,14 @@ CS011、014、015及#1–6原限定VERIFIED不变，无新增确定生产P1/P2�
 - SECURITY.md:26–27 已同步实际过滤字段、同JVM append lock边界及历史日志不会自动改写。符合上一轮文档建议，未观察真实数据泄漏，无新的生产源码改动。
 
 CS011/014/015及#1–6原限定验收保留，无新增确定生产P1/P2。现有[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍指向历史2361fbd，tag和资产元数据不变，不包含本轮改进。仅维护审计文档，未运行项目代码/API、改变main/Issue/release或触发CI。
+
+
+## 审核记录 029 · 2027-01-01（UTC+8） — Protocol/redaction and stdio framing hardening
+
+审核对象：main `e941eabd53c58434ad1c82b7b5b73d95672920fa`（相对028向前4、落后0，5文件）。独立模型 GPT-6.2 Astra Ultra。[CI53150514178/job164588414390](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53150514178/job/164588414390) Temurin21，114 core+33 stdio+2 eval=149/149，零失败/错误/跳过，新增ProtocolAndRedactionAdversarialTest 20/20、StdioProxyFramingAndLifecycleTest 7/7。真实构建JAR Shield-only smoke 10/10需分页且通过、10/10固定召回、0工具错误/合成泄漏、估算143298→11214、p95 354.34ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API，Stage2 8/8、40/40有限合成锚，112097→3629估算96.76%。
+
+- McpProtocolHandler:127–129,372–431 对重复JSON键、不可关联工具调用及非法参数收紧，read_chunk:1081–1098在窄化之前饱和大整型。新增AdversarialTest:35–77,83–112,123–140 固定非法call/重复键、大Unicode关联、混合结果块和整数分块正负控；:157–193有限脱敏与幂等测试通过。仅当前合成协议及脱敏样本，不是任意输入或第三方客户端全面兼容。
+- StdioProxyRunner:299–305 超stderr阈值后继续丢弃剩余流而非立即关闭上游管道，FramingAndLifecycleTest:164–172验证超过2MiB合成stderr后仍获得正常JSON且诊断<1024；不保证总I/O有界，也不恢复后续正常stderr，README:92应同步实际行为。Runner:344–350仅保留有限形态INFO标签而非任意完整stdout脏行，不宣称零源文字回显。:527新增200ms reader join，Test:89–119仅证明当前可中断管道/有限HotSpot生命周期，不保证任意输入流或持续洪泛都退出。未观察真实秘密泄漏或新增确定安全回归。
+- **CS-016 P2 OPEN — consistent integer normalization for evidence search.** McpProtocolHandler:1124–1127 对搜索的context_lines、max_matches仍直接窄化整型，:1167–1179公开schema为integer；EvidenceStore:319–322,351–363在此之后才限幅。合法超int范围的正整数可在窄化时回绕，返回数/上下文方向与已修复read_chunk不一致。明确输入范围、在窄化前统一饱和或显式拒绝，并用合成多匹配且按原行编号的证据验证上下界、超int及默认值。静态推导、未执行该负例；既有残余正确性边界，不证明泄漏或突破搜索工作预算，不据此重开#2。
+
+CS008固定语料离线门槛仍VERIFIED、整体PARTIAL，真实同预算三臂、完整usage及成熟外部Modern客户端待验；CS011/014/015与#1–6原限定状态不变。旧[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍2361fbd，不含本轮改进。仅维护审计文档，未运行源码/API、触发CI、修改main/Issue/release。
