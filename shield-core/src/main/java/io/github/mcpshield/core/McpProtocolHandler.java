@@ -124,7 +124,9 @@ public final class McpProtocolHandler {
         }
     }
 
-    private final ObjectMapper mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    // A verbatim forward must not let another parser select a different tool or ID.
+    private final ObjectMapper mapper = new ObjectMapper().enable(
+            DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private final ShieldConfig config;
     private final RedactionEngine redactor;
     private final EvidenceStore store;
@@ -306,7 +308,7 @@ public final class McpProtocolHandler {
                 return VirtualToolAdmission.notVirtual();
             }
             JsonNode params = obj.get("params");
-            if (params == null || !params.has("name") || !params.get("name").isTextual()) {
+            if (!validToolParams(params)) {
                 return VirtualToolAdmission.notVirtual();
             }
             String toolName = params.get("name").asText();
@@ -370,6 +372,11 @@ public final class McpProtocolHandler {
         return redactor.redactLine(detectedProtocol);
     }
 
+    private static boolean validToolParams(JsonNode params) {
+        return params != null && params.path("name").isTextual() && !params.get("name").textValue().isBlank()
+                && (!params.has("arguments") || params.get("arguments").isObject());
+    }
+
     public Action onClientMessage(String rawJson) {
         JsonNode root;
         try {
@@ -395,10 +402,11 @@ public final class McpProtocolHandler {
         }
 
         String method = obj.get("method").asText();
-        detectProtocolFromClientRequest(method, obj);
-
-        // Notification (no id): pass through verbatim (including notifications/cancelled)
-        if (!hasId) {
+        if (!obj.has("id")) {
+            // Tool calls require correlation. Never forward them around execution policy.
+            if ("tools/call".equals(method)) {
+                return new Action(null, null);
+            }
             return Action.toUpstream(rawJson);
         }
 
@@ -409,10 +417,13 @@ public final class McpProtocolHandler {
         }
         String idKey = idKey(idNode);
 
+        if ("tools/call".equals(method) && !validToolParams(obj.get("params"))) {
+            return Action.toClient(errorJson(idNode, -32602, "Expected a tool name and optional arguments object"));
+        }
+        detectProtocolFromClientRequest(method, obj);
         if ("tools/call".equals(method)) {
             JsonNode params = obj.get("params");
-            String toolName = (params != null && params.has("name") && params.get("name").isTextual())
-                    ? params.get("name").asText() : "";
+            String toolName = params.get("name").textValue();
 
             VirtualToolKind localKind = null;
             synchronized (lifecycleLock) {
@@ -1067,12 +1078,22 @@ public final class McpProtocolHandler {
         return resultObj.has("elicitation") || resultObj.has("inputRequired");
     }
 
+    // Saturate before narrowing so the store clamps oversized integers in the right direction.
+    private static int chunkInteger(JsonNode args, String field, int fallback) {
+        JsonNode value = args == null ? null : args.get(field);
+        if (value == null) return fallback;
+        if (value.isIntegralNumber() && !value.canConvertToInt()) {
+            return value.bigIntegerValue().signum() < 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        }
+        return value.asInt(fallback);
+    }
+
     private String handleVirtualReadChunk(JsonNode idNode, JsonNode params, String boundToolName) {
         long start = System.nanoTime();
         JsonNode args = params != null ? params.get("arguments") : null;
         String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
-        int startLine = args != null && args.has("start_line") ? args.get("start_line").asInt(1) : 1;
-        int limit = args != null && args.has("limit") ? args.get("limit").asInt(60) : 60;
+        int startLine = chunkInteger(args, "start_line", 1);
+        int limit = chunkInteger(args, "limit", 60);
 
         EvidenceStore.ReadResult res = store.readChunk(sessionId, upstreamId, handleId, startLine, limit);
         long ms = (System.nanoTime() - start) / 1_000_000L;
