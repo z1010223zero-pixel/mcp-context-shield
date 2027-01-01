@@ -255,3 +255,15 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-013 P2 PARTIAL（原时长选择修复通过）**：JvmLogCompressor:501–567读取Legacy外层括号尾部时长、Modern统一尾部唯一时长，未确定标unknown；Test:215–257覆盖子阶段120ms/外层780ms、用户CPU时间1.8s/外层450ms、500/500.001ms与多时长歧义，原错误通过有限合成门槛。仍需真实成对HotSpot日志：:194–211,536–557会把正常 `[gc,start]` 的无时长开始行计入unknown事件、随后同一GC结束行另计正常；开始行不等于总时长未知的完成事件。加入同GC ID start/end、缺失结束与完成unknown的对照并分别计数；实际旧/新版冻结采集验收仍未独立执行。
 
 CS008仍PARTIAL，#1–6 CLOSED与其他旧问题限定VERIFIED不变。仅维护审计文档，未新增Issue、执行API/项目脚本、发布或批准整体Stage2。
+
+
+## 审核记录 023 · 2027-01-01（UTC+8） — remaining gates and Stage 2 extractors
+
+审核对象：main `5813b1797dd288f065e2a9024dec725d28c2e94f`。先独立审查 `a2e6822c44547e608a9c1bfde6be4c510b529d95`（相对Audit022 +7/-0，9文件），[CI 53088298101/job164393720033](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53088298101/job/164393720033) 90/90；写前HEAD检查发现main更新，停止旧结果写入，补审新提交（+2/-0，5文件，压缩器未变）。独立模型 GPT-6.2 Astra Ultra。[最新CI 53088669430/job164394894998](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53088669430) Temurin21，core73（26 compressor+36 protocol/security+8 redaction+3 budget）+stdio26+eval2=101/101，零失败/跳过，21/21子进程。Stage1离线10/10、p95 294.66ms、进程组clean、0 API；Stage2 8组固定合成样本（含新增死锁、HTTP级联、endpoint脱敏及partial deadlock负控）全部通过，40/40有限合成证据行，含固定盲取的估算112,097→3,621（96.77%）。固定fixture不是生产分布或实际模型准确率。新增8项脱敏测试覆盖合成输入、缓存/检索、跨行处理和JSON输出场景；3项预算测试覆盖UTF-8/CRLF边界、重复计数与9档预算x缓存状态，有限测试通过不代表实际零泄漏。未观察实际凭据暴露，未独立执行代码或第三方客户端/模型。
+
+- **CS-011 · 原P1字节上限 VERIFIED；余P2 PARTIAL**：JvmLogCompressorTest:433–488新增512B缓存/超容遗漏说明与长OOM/普通根因保留，原单链反例通过。仍有混合段竞争：JvmLogCompressor:1102–1115在实际输出前根据初始可用预算预测链可放入，提前将singleton根因标为emittedInStack；1118–1189后续其它提取段消耗预算，1191–1222才实际选链。合成1024B预算，短OOM+一条业务frame以及80条有效GC高暂停日志；源码分支及ASCII长度独立计算，初始链可容、GC段后空间不足compact chain，已有GC省略标记不触发compact替代，OOM锚可能消失。硬上限未被破坏。最新Stage2BudgetTest:16–86不覆盖混合竞争。要求根因锚实际输出后才抑制或先保留最小关键锚；混合OOM+GC/HTTP、多个链在前、缓存回读；省略状态独立于正文词语。静态推演，未运行。
+- **CS-012 P2 VERIFIED（原时间戳独立启动事件边界）**：JvmLogCompressor:248–295对新记录结束前链并保持未解计数；Test:490–519相邻独立正反顺序与真正连续包装链，原SQL/截断对照仍绿。不保证任意无结构/跨进程日志归因。
+- **CS-013 P2 VERIFIED（原外层时长及单源同ID配对的合成门槛）**：JvmLogCompressor:215–244,330–333,790–815区分unified-start、已完成未知和未关闭开始；Test:523–549分别检验完整paired及混合missing/unknown，原legacy外层与统一唯一尾时长正负仍绿。只按GC ID匹配，不证明多JVM或日志混合身份；真实旧/新版HotSpot采集仍待独立测试。最新COMPRESSOR_TUNING:17–20和EXTRACTOR_CONTRACTS:15–23已正确同步总时长规则。
+- **CS-014 P2 OPEN — downstream event ownership.** JvmLogCompressor:703–740 的6行邻近窗口不随独立时间戳记录清零；另一事件的Caused by可被当作前一孤立HTTP 503/timeout证据，1042–1046的全局concrete/business判断可消掉不足提示。最新EXTRACTOR_CONTRACTS:48–56已明确邻近不证明请求身份，这是合理边界，但不足提示仍需按记录/链归属。补孤立网关症状后紧邻无关异常负控及同一连续调用链正控，保留邻近证据但不可借用原因消除不确定性。未观察实际误诊。死锁节按文档仅保留JVM报告和参与者证据，不独立验证等待图环。
+
+CS008仍PARTIAL（真实同预算三臂/真实Modern客户端/usage），#1–6继续CLOSED。仅维护文档、不创建Issue或发布，不批准整体Stage2。
