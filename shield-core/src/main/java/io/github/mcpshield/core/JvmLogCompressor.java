@@ -649,7 +649,9 @@ public final class JvmLogCompressor {
 
                 boolean newThread = THREAD_HEADER.matcher(line).find();
                 boolean wait = MONITOR_WAIT.matcher(line).find();
-                boolean detail = wait || line.stripLeading().startsWith("- locked <")
+                // A held monitor alone does not make an idle worker blocked.
+                boolean detail = wait || ((inCycle || (header >= 0 && relevant))
+                        && line.stripLeading().startsWith("- locked <"))
                         || line.contains("Thread.State: BLOCKED")
                         || (inCycle && line.contains("which is held by"));
                 Matcher stack = STACK_FRAME.matcher(line);
