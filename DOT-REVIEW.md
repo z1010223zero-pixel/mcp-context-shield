@@ -357,3 +357,14 @@ CS008固定语料离线门槛仍VERIFIED、整体PARTIAL，真实同预算三臂
 - **CS-017 P2 OPEN — separate stack discovery from rendering cap.** JvmLogCompressor:922–923,966–975,986–1003,1053–1066,1104–1105在前8个通用异常链内才更新部分全局标志并整体跳过其span；超出展示上限的嵌套异常会逐行再次计为独立链。:1267,1304–1309基于该计数报告遗漏。合成场景中前8个无因果的普通栈之后出现第9个含普通Caused by的栈，可能把唯一因果链报告为不存在、将1个遗漏链计成2个。原23389fa已有该残余，不是本轮新引入。应将有界span扫描/特征统计和前8个渲染解耦，合成第9个简单/嵌套/suppressed-only正负控，足够预算保留前8个，准确报告单个遗漏与全局标志，保留原行号与句柄。静态推导未执行此反例；不是证据安全泄漏/搜索预算问题。
 
 CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状态不变。旧preview仍2361fbd，资产摘要不变，不含新修复。仅更新审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 032 · 2027-01-02（UTC+8） — CLI startup and burst lifecycle
+
+审核对象：main `cd32d4062488643ab9517968fcb79539b362b0dd`（相对031向前2、落后0，3文件）。独立模型 GPT-6.2 Astra Ultra。[CI53189462574/job164711218216](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53189462574/job/164711218216) Temurin21，176/176（132+42+2），零失败/错误/跳过；新增ShieldCliAndBurstResilienceTest 9/9，打包成功。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10固定召回、0工具错误/合成泄漏、143298→11214估算、p95 186.45ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API；Stage2 8/8、40/40固定合成锚、112097→3629估算96.76%。
+
+- ShieldStdioMain:23–32,68–97,113–119 对缺值/未知参数、路径和IO错误使用有限诊断；StdioProxyRunner:245–264将配置相关组件构造置于启动子进程之前。ShieldCliAndBurstResilienceTest:38–148验证合成错误、不回显指定canary、帮助和版本、无效路径先于启动、损坏统计行及不可写统计仍可正常代理。测试classpath新JVM而非发布JAR的版本值验收；Windows文件锁分支未在Linux CI执行，未验证所有落盘权限或诊断渠道。
+- ShieldCliAndBurstResilienceTest:194–250 验证24个不同ID逐一对应（20上游echo、2 read、2 search）、缓存证据和统计计数；:253–269 24通知不回包、不统计；输出已关闭的24在途调用按聚合事件计账。后者不是24个唯一响应可被真实可写客户端接收或业务恰好执行一次的证据；线程快照仅当前HotSpot/JVM固定命名范围。
+- CS017原链统计问题仍OPEN（核心压缩器无改动）；CS008固定语料离线门槛VERIFIED、整体PARTIAL，同预算三臂盲测、完整usage与成熟第三方Modern客户端尚待验收。其余CS及#1–6限定状态不变。暂无本差异新增确定P1/P2；旧preview仍2361fbd，资产摘要未变，不含本次修复。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
