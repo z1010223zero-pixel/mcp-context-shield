@@ -671,6 +671,27 @@ public final class RedactionEngine {
         return new StreamingLineRedactor();
     }
 
+    // Apply only to log tools. General passthrough retains benign query fields.
+    private static final Pattern LOG_QUERY = Pattern.compile(
+            "(?<![^\\s\"<>])([^\\s?\"<>/]*+/[^\\s?\"<>]*+\\?)[^\\s\"<>]+");
+    private static final Pattern LOG_AUTH = Pattern.compile(
+            "(?i)(\\b(?:Authorization|X-Api-Key|X-Auth-Token)\\h*[:=]\\h*+)"
+                    + "(?!\\[REDACTED:HTTP_SECRET_HEADER\\]\\h*$)[^\\r\\n]+", Pattern.MULTILINE);
+
+    public RedactionResult redactLogText(String input) {
+        RedactionResult base = redactText(input);
+        AtomicInteger count = new AtomicInteger(base.redactionCount());
+        String masked = LOG_AUTH.matcher(base.redactedText()).replaceAll(match -> {
+            count.incrementAndGet();
+            return "$1[REDACTED:HTTP_SECRET_HEADER]";
+        });
+        String result = LOG_QUERY.matcher(masked).replaceAll(match -> {
+            count.incrementAndGet();
+            return "$1[REDACTED:QUERY]";
+        });
+        return new RedactionResult(result, count.get());
+    }
+
     public RedactionResult redactText(String input) {
         if (input == null || input.isEmpty()) {
             return new RedactionResult(input == null ? "" : input, 0);

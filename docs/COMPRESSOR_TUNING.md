@@ -25,12 +25,24 @@ machine-readable output. Keep `strictMode` enabled for redaction on passthrough.
   It retains these markers, subsequent `Caused by:` lines, and `Description:`
   and `Action:` hints. A standalone hint label also retains the next nonblank
   line. Check the stack section for evidence already emitted there.
+- **Deadlocks and blocked threads** retain the JVM's singular or numbered
+  deadlock banner, participant headers, blocked states, monitor waits, owners,
+  held locks and the first configured business frame per thread. A banner
+  with fewer than two waiting participants triggers the warning.
+- **Downstream HTTP/RPC** retains HTTP 502/503/504, `HttpServerErrorException`,
+  socket, connect and generic timeout exceptions, nearby endpoint lines
+  (within six lines), nested causes and top business frames. Log tools mask
+  URL queries and authorization values before extraction and storage.
+  A standalone gateway status or timeout is inconclusive.
+
+Each new section keeps at most 24 lines (first and last 12), with up to
+512 characters of each redacted line. Use the original anchors for details.
 
 ## Verify the diagnosis
 
-`INSUFFICIENT_EVIDENCE_WARNING` flags truncation, a startup chain whose last
-cause is missing or inconclusive without a detailed OOM, or a log lacking
-all four of detailed OOM, cause chain, lock contention and exception block.
+`INSUFFICIENT_EVIDENCE_WARNING` also flags truncation, a startup chain whose
+last cause is missing or inconclusive without a detailed OOM, or a log
+lacking a detailed OOM, cause chain, lock contention or exception stack.
 GC spikes alone cannot establish a leak. Even without a warning, verify the
 surrounding lines before assigning a cause.
 

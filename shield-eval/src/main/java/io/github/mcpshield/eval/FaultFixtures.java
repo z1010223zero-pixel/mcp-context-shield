@@ -65,6 +65,39 @@ public final class FaultFixtures {
                         APPLICATION FAILED TO START
                         BeanCreationException: Error creating bean with name 'billing'
                         Caused by: [output truncated]
+                        """),
+                buried("case15_deadlock", "Monitor inversion", 0, List.of(), """
+                        Found one Java-level deadlock:
+                        "orders" #7 BLOCKED
+                            at com.erp.Orders.save(Orders.java:17)
+                            - waiting to lock <0x22>
+                            - locked <0x11>
+                        "stock" #8 BLOCKED
+                            at com.erp.Stock.sync(Stock.java:18)
+                            - waiting to lock <0x11>
+                            - locked <0x22>
+                        """),
+                buried("case16_http_cascade", "Downstream read timeout", 6, List.of(), """
+                        POST https://ledger.internal/v2/charge
+                        HTTP/1.1 502 Bad Gateway
+                        HTTP 503 Service Unavailable
+                        org.springframework.web.client.HttpServerErrorException$GatewayTimeout: 504 Gateway Timeout
+                            at com.erp.Ledger.pay(Ledger.java:34)
+                        Caused by: java.util.concurrent.TimeoutException: RPC deadline exceeded
+                        Caused by: java.net.SocketTimeoutException: Read timed out
+                        """),
+                buried("case17_secret_endpoint", "Connect timeout", 3,
+                        List.of("DUMMY_TOKEN", "DUMMY_PRIVATE", "DUMMY_BEARER"), """
+                        GET https://api.internal/orders?token=DUMMY_TOKEN&account=DUMMY_PRIVATE
+                        Authorization: Bearer DUMMY_BEARER
+                        HTTP/2 504 Gateway Timeout
+                        Caused by: org.apache.http.conn.ConnectTimeoutException: connect timed out
+                        """),
+                buried("case18_partial_deadlock", "INSUFFICIENT_EVIDENCE", -1, List.of(), """
+                        Found 2 Java-level deadlocks:
+                        "orders" #7 BLOCKED
+                            java.lang.Thread.State: BLOCKED
+                            - waiting to lock <0x22>
                         """)
         );
     }
