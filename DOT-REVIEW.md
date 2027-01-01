@@ -302,3 +302,14 @@ CS012/013及旧#1–6限定结案不变。仅维护独立审计文档；本轮�
 - **新增并发与隔离测试通过（限定范围）**：EvidenceStore:220–258,395–418在同步区完成授权后才更新LRU，句柄与当前条目及保留墓碑判重；ProtocolConcurrencyAndStressTest:137–193用16个同进程独立handler共享store、4轮128唯一handle、960次交叉拒绝与精确本方L2/L3；:197–231分页/乱序/不可压缩契约，:236–271两MiB Unicode单行超容、1024B缓存不破坏、合法LRU提升、拒绝后顺序保持及注入重复handle两条11B计量。已修具体边界，不证明16个真实第三方客户端、跨进程或任意租户资源配额，SECURITY.md明确共享cap可跨会话逐出。
 
 当前[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍对应旧2361fbd，tag/资产元数据不变，不含上述修复；未下载/执行旧附件。CS014/015与其余旧#1–6/012/013有限验收继续有效。无新增确定运行时P1；仅维护审计文档，未运行项目代码、付费API、触发CI或改main/Issue/release。
+
+
+## 审核记录 027 · 2027-01-01（UTC+8） — Per-case retrieval gates, config and stats edges
+
+审核对象：main `8a71ab570d5c8fa026c20a245fbd44a351811546`（相对026向前6、落后0，9文件），GPT-6.2 Astra Ultra独立复核。[CI53118680828/job164488725766](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53118680828/job/164488725766) Temurin21：core94（旧81+8配置/统计+5精度）+stdio26（官方SDK E2E1+CLI4+subprocess21）+eval2=122/122，零失败/错误/跳过；真实构建JAR Shield-only smoke 报10/10需分页、10/10通过、28/28目标行检查、10/10固定召回、0工具错误/合成泄漏，143298→11229估算，p95 316.17ms、进程组clean；LLM脚本self-test 0 API。Stage2 8/8合成，40/40有限锚，112097→3629估算96.76%；不是实际模型诊断准确率/账单。
+
+- **CS-008 PARTIAL（原字段误用修正，逐case门槛加强）**：stage1_head_to_head.py:42–46,434–451已读取非空raw_log，不再默认为错误的raw_text；:459–478,600–609增加目标行内容及逐case读取结果、全局一致性，最新实际CI报10/10需读且通过。仍需独立验收预期：:85–90优先使用待测summary自报redacted_bytes决定requires_chunk，不是独立固定分母；:49–82允许通用脱敏占位符（整行占位符只要求源行非空），不能证明全部回读内容与独立脱敏原行严格一致。固定语料需独立冻结每case压缩/读取预期、脱敏源行与页；加入少报尺寸/缺句柄及合成错误掩码负控，并在CI实际运行新增本脚本 `--self-test`（本轮日志只证明head-to-head smoke和另一LLM脚本self-test）。无本轮实际漏读的证据，不将上述测试门槛缺口当运行时故障。真实同预算多轮三臂、完整usage及成熟外部Modern客户端仍待。
+- **配置/统计有限边界通过**：ShieldConfig:45–52,134–234新增重复键/未知字段/类型/溢出拒绝、现有运行时最小值及stderr乘数界限；ConfigAndStatsEdgeTest:30–89合成正负控。StatsLogger:46,63–106,113–141严格字段写出、坏行跳过及同JVM静态append锁；Test:92–154验证合成坏行和150个并发事件不丢、输出仅生成时间、allowlisted action及数字。未证明跨进程写同文件完整性或历史日志被清理；SECURITY.md:26仍列session/protocol/tool字段，应同步新schema和历史记录边界。
+- **精度有限修复通过**：JvmLogCompressor:650–656仅有监视器持有不再使空闲等待worker成为blocked证据；Stage2PrecisionAndFalsePositiveTest的5例覆盖健康启动、500.0ms阈值及子阶段、业务数字近似HTTP错误、正常WAITING/TIMED_WAITING持锁和截断正文区分。仅合成正负控，不等于实际生产误报率。
+
+CS011、014、015及#1–6原限定VERIFIED不变，无新增确定生产P1/P2。[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍旧2361fbd，tag和资产元数据不变，不含此次修复。仅更新审计文档，未运行项目/API、触发CI或修改main/Issue/release。
