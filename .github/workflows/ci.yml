@@ -33,6 +33,7 @@ jobs:
       - name: Run offline Stage 1 real-JAR smoke & blind-ID eval self-test
         run: |
           python3 -m py_compile eval/fixture_mcp_server.py eval/stage1_head_to_head.py eval/stage1_llm_eval.py
+          python3 eval/stage1_head_to_head.py --self-test
           java -cp "shield-eval/target/classes:shield-stdio/target/shield-stdio-0.1.0-SNAPSHOT.jar" \
             io.github.mcpshield.eval.FaultFixturesExportMain --output /tmp/stage1_fixtures.json
           python3 eval/stage1_head_to_head.py --smoke \

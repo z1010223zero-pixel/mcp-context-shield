@@ -23,7 +23,8 @@
    - Expired handles return `HANDLE_EXPIRED`; LRU-evicted handles return `HANDLE_EVICTED`.
    - Virtual read/search tools **never** re-execute the upstream tool.
 6. **Privacy-Safe Metrics (`stats.jsonl`)**:
-   - Logs ONLY timestamps, session ID, protocol version, tool name, action enum, byte/token counts, redaction count, and latency. Zero bodies, zero arguments, zero credentials.
+   - Logs ONLY generated `timestamp`, allowlisted `action` enum, and non-negative numeric counters (`rawBytes`, `outBytes`, `estRawTokens`, `estOutTokens`, `redactions`, `latencyMs`). Caller-supplied strings (`sessionId`, `protocol`, `tool`) are intentionally stripped; zero bodies, zero arguments, zero credentials.
+   - Appends are synchronized via a same-JVM lock (not cross-process file locking), malformed/partial lines are skipped on aggregation, and pre-existing log files created by older builds are not retroactively rewritten.
 
 ## Verified concurrency and isolation
 

@@ -36,7 +36,9 @@ from typing import Any
 ANCHOR_RE = re.compile(r"L(\d+)")
 HANDLE_RE = re.compile(r"handle_id:\s*(ev_[a-zA-Z0-9_-]+)")
 REDACTED_TOKEN_RE = re.compile(r"\[REDACTED:[A-Z0-9_:]+\]")
-SOURCE_REDACTED_BYTES_RE = re.compile(r"redacted_bytes=(\d+)")
+PEM_LINE_MARKER_RE = re.compile(r"^\[REDACTED:PRIVATE_KEY(?::LINE_\d+)?\]$")
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 _-]*PRIVATE KEY-----")
 
 
 def extract_raw_log(case: dict[str, Any]) -> str:
@@ -44,6 +46,20 @@ def extract_raw_log(case: dict[str, Any]) -> str:
     if not isinstance(raw_log, str) or not raw_log:
         raise ValueError(f"Missing or empty raw_log in case {case.get('case_id')}")
     return raw_log
+
+
+def is_line_in_pem_block(raw_lines: list[str], line_no: int) -> bool:
+    in_pem = False
+    for idx, line in enumerate(raw_lines, start=1):
+        starts = bool(PEM_BEGIN_RE.search(line))
+        ends = bool(PEM_END_RE.search(line))
+        if starts:
+            in_pem = True
+        if idx == line_no:
+            return in_pem
+        if ends:
+            in_pem = False
+    return False
 
 
 def verify_chunk_line_matches_source(chunk: str, line_no: int, raw_lines: list[str]) -> bool:
@@ -59,35 +75,51 @@ def verify_chunk_line_matches_source(chunk: str, line_no: int, raw_lines: list[s
     if not REDACTED_TOKEN_RE.search(chunk_line):
         return False
     parts = REDACTED_TOKEN_RE.split(chunk_line)
-    # Whole-line redaction marker (e.g. [REDACTED:PRIVATE_KEY:LINE_1])
+    # Whole-line redaction marker is ONLY valid for an actual PEM private-key block line
     if all(p == "" for p in parts):
-        return bool(source_line)
+        return bool(PEM_LINE_MARKER_RE.match(chunk_line)) and is_line_in_pem_block(raw_lines, line_no)
     pos = 0
     for idx, part in enumerate(parts):
-        if not part:
-            continue
         if idx == 0:
-            if not source_line.startswith(part):
-                return False
-            pos = len(part)
+            if part:
+                if not source_line.startswith(part):
+                    return False
+                pos = len(part)
         elif idx == len(parts) - 1:
-            if not source_line.endswith(part) or source_line.rfind(part) < pos:
+            if part:
+                end_pos = source_line.rfind(part)
+                if not source_line.endswith(part) or end_pos <= pos:
+                    return False
+                pos = len(source_line)
+            elif pos >= len(source_line):
                 return False
-            pos = len(source_line)
         else:
-            found = source_line.find(part, pos)
+            if not part:
+                return False
+            found = source_line.find(part, pos + 1)
             if found < 0:
                 return False
             pos = found + len(part)
     return True
 
 
-def case_requires_chunk(raw_log: str, summary: str, threshold_bytes: int) -> bool:
-    raw_bytes = len(raw_log.encode("utf-8"))
-    m = SOURCE_REDACTED_BYTES_RE.search(summary)
-    if m:
-        return int(m.group(1)) > threshold_bytes
-    return raw_bytes > threshold_bytes
+def case_requires_chunk(raw_log: str, threshold_bytes: int) -> bool:
+    # Independent of proxy self-reported summary stats so under-reporting cannot bypass chunk gates.
+    return len(raw_log.encode("utf-8")) > threshold_bytes
+
+
+def evaluate_case_chunk_gate(
+    requires_chunk: bool, handle_id: str, chunk_calls: int, chunk_verified: int, tool_errors: int
+) -> tuple[bool, int]:
+    errors = tool_errors
+    if requires_chunk and not handle_id:
+        errors += 1
+    if requires_chunk and (chunk_calls == 0 or chunk_verified != chunk_calls):
+        errors += 1
+    passed = (not requires_chunk) or (
+        bool(handle_id) and chunk_calls > 0 and chunk_verified == chunk_calls and errors == 0
+    )
+    return passed, errors
 
 
 def run_self_test() -> None:
@@ -102,24 +134,35 @@ def run_self_test() -> None:
     src = [
         "2026-06-01 INFO start",
         "2026-06-01 url=jdbc:mysql://admin:DUMMY_SECRET@db.internal:3306/erp",
-        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC",
+        "-----BEGIN PRIVATE KEY-----",
+        "DUMMY_SYNTHETIC_PEM_BODY_LINE_001",
+        "-----END PRIVATE KEY-----",
     ]
     assert verify_chunk_line_matches_source("L1: 2026-06-01 INFO start\nL2: ...", 1, src)
     assert verify_chunk_line_matches_source(
         "L2: 2026-06-01 url=jdbc:mysql://[REDACTED:URI_CREDENTIAL]@db.internal:3306/erp", 2, src
     )
-    assert verify_chunk_line_matches_source("L3: [REDACTED:PRIVATE_KEY:LINE_1]", 3, src)
+    assert verify_chunk_line_matches_source("L4: [REDACTED:PRIVATE_KEY:LINE_2]", 4, src)
+    # Negative controls: wrong content, wrong line, tampered surrounding text, fake mask on plain INFO line
     assert not verify_chunk_line_matches_source("L1: WRONG LINE CONTENT", 1, src)
     assert not verify_chunk_line_matches_source("L2: 2026-06-01 INFO start", 2, src)
     assert not verify_chunk_line_matches_source(
         "L2: 2026-06-01 url=jdbc:mysql://[REDACTED:URI_CREDENTIAL]@evil.host:3306/erp", 2, src
     )
+    assert not verify_chunk_line_matches_source("L1: [REDACTED:PRIVATE_KEY:LINE_1]", 1, src)
+    assert not verify_chunk_line_matches_source("L1: [REDACTED:BEARER_TOKEN]", 1, src)
     assert not verify_chunk_line_matches_source("L99: out of range", 99, src)
 
-    # 3. Per-case threshold gate (positive + negative controls)
-    assert case_requires_chunk("x" * 5000, "source_stats: total_lines=1, redacted_bytes=5000", 4096)
-    assert not case_requires_chunk("x" * 100, "source_stats: total_lines=1, redacted_bytes=100", 4096)
-    print("HEAD_TO_HEAD_SELF_TEST_OK: verified raw_log extraction, redacted source-line matching, and per-case chunk gates")
+    # 3. Independent threshold gate (under-reported summary cannot bypass) & missing-handle negative control
+    assert case_requires_chunk("x" * 5000, 4096)
+    assert not case_requires_chunk("x" * 100, 4096)
+    passed_ok, err_ok = evaluate_case_chunk_gate(True, "ev_abcdefghijklmnopqrst", 2, 2, 0)
+    assert passed_ok and err_ok == 0
+    passed_no_handle, err_no_handle = evaluate_case_chunk_gate(True, "", 0, 0, 0)
+    assert not passed_no_handle and err_no_handle > 0
+    passed_partial, err_partial = evaluate_case_chunk_gate(True, "ev_abcdefghijklmnopqrst", 2, 1, 0)
+    assert not passed_partial and err_partial > 0
+    print("HEAD_TO_HEAD_SELF_TEST_OK: verified independent raw_log gate, strict PEM/redacted source-line matching, and negative controls")
 
 EXPECTED_CASE_IDS = (
     "case1_midlog_caused_by",
@@ -444,9 +487,7 @@ def run_shield_arm(
                 chunk_verified = 0
                 handle_match = HANDLE_RE.search(summary)
                 handle_id = handle_match.group(1) if handle_match else ""
-                requires_chunk = case_requires_chunk(raw_log, summary, threshold_bytes)
-                if requires_chunk and not handle_id:
-                    tool_errors += 1
+                requires_chunk = case_requires_chunk(raw_log, threshold_bytes)
                 if handle_id:
                     anchors = sorted({int(m) for m in ANCHOR_RE.findall(summary)})
                     target_lines = anchors[:3] if anchors else [1]
@@ -465,10 +506,8 @@ def run_shield_arm(
                             tool_errors += 1
                         combined_parts.append(chunk)
                         total_ms += chunk_ms
-                if requires_chunk and (chunk_calls == 0 or chunk_verified != chunk_calls):
-                    tool_errors += 1
-                chunk_passed = (not requires_chunk) or (
-                    bool(handle_id) and chunk_calls > 0 and chunk_verified == chunk_calls and tool_errors == 0
+                chunk_passed, tool_errors = evaluate_case_chunk_gate(
+                    requires_chunk, handle_id, chunk_calls, chunk_verified, tool_errors
                 )
                 combined = "\n\n".join(combined_parts)
                 results[cid] = {
