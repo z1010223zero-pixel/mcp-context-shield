@@ -24,3 +24,9 @@
    - Virtual read/search tools **never** re-execute the upstream tool.
 6. **Privacy-Safe Metrics (`stats.jsonl`)**:
    - Logs ONLY timestamps, session ID, protocol version, tool name, action enum, byte/token counts, redaction count, and latency. Zero bodies, zero arguments, zero credentials.
+
+## Verified concurrency and isolation
+
+`ProtocolConcurrencyAndStressTest` runs 16 in-process sessions (eight Classic and eight Modern) with separate handlers sharing one `EvidenceStore` and upstream ID. Sessions reuse request IDs and pagination cursors. The suite checks distinct evidence handles, stable redaction and line anchors, and denial of every tested foreign `shield_read_chunk` request without changing LRU order.
+
+Only completed discovery chains publish tool contracts. Undiscovered tools and schema-bearing, structured, multi-item, image or error responses remain uncompressed. A 2 MiB single-line Unicode input above the cache cap produces a bounded, valid UTF-8 summary with `NONE (OVER_CAPACITY)` and preserves existing entries. The byte cap is shared, so accepted writes can evict another session’s evidence.

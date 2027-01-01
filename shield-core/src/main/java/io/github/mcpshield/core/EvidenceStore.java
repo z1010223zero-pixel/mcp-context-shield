@@ -180,7 +180,8 @@ public final class EvidenceStore {
         }
         return new String(out);
     }
-    private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
+    // Promote explicitly after authorization so denied lookups cannot influence eviction.
+    private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
     private final Set<String> evictedHandles = new LinkedHashSet<>();
     private final Set<String> expiredHandles = new LinkedHashSet<>();
     private long currentBytes = 0L;
@@ -226,6 +227,9 @@ public final class EvidenceStore {
         }
 
         String handleId = handleIdSupplier.get();
+        while (entries.containsKey(handleId) || evictedHandles.contains(handleId) || expiredHandles.contains(handleId)) {
+            handleId = defaultHandleIdGenerator();
+        }
         List<String> lines = List.of(normalized.split("\n", -1));
         Instant expiresAt = clock.instant().plusSeconds(ttlSeconds);
 
@@ -250,6 +254,7 @@ public final class EvidenceStore {
             return new LookupResult(err, null);
         }
         Entry entry = entries.get(handleId);
+        entries.putLast(handleId, entry);
         return new LookupResult(Status.OK, entry.redactedLines);
     }
 
