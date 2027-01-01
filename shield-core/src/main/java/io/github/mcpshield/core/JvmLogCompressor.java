@@ -142,8 +142,11 @@ public final class JvmLogCompressor {
         }
 
         void recordOccurrence(int index, int p) {
-            this.lastIndex = index;
-            this.count++;
+            // One source line can match multiple rules (e.g. a Spring cause that is also an OOM).
+            if (index != lastIndex) {
+                lastIndex = index;
+                count++;
+            }
             if (p > this.priority) {
                 this.priority = p;
             }
@@ -1453,7 +1456,10 @@ public final class JvmLogCompressor {
 
         String finalSummary = headerStr + body + footerStr;
         boolean missingOmissionMarker = anyBudgetOmission && !omissionNoticeEmitted;
-        if (utf8Length(finalSummary) > effectiveMaxBytes || missingOmissionMarker) {
+        // A notice can fit before any source line does. Keep the compact anchor in that gap.
+        boolean omittedAllAnchors = anyBudgetOmission && !faults.anchorGroups.isEmpty()
+                && body.indexOf("\nL") < 0;
+        if (utf8Length(finalSummary) > effectiveMaxBytes || missingOmissionMarker || omittedAllAnchors) {
             // Compact fallback for extremely tight budgets (including 512B) that ALWAYS preserves
             // omission notice, top root-cause line when space allows, and strict cached/uncached handle contract.
             String compactHead = "[MCP-SHIELD JVM EVIDENCE SUMMARY]\n"
