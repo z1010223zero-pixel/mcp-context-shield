@@ -313,3 +313,13 @@ CS012/013及旧#1–6限定结案不变。仅维护独立审计文档；本轮�
 - **精度有限修复通过**：JvmLogCompressor:650–656仅有监视器持有不再使空闲等待worker成为blocked证据；Stage2PrecisionAndFalsePositiveTest的5例覆盖健康启动、500.0ms阈值及子阶段、业务数字近似HTTP错误、正常WAITING/TIMED_WAITING持锁和截断正文区分。仅合成正负控，不等于实际生产误报率。
 
 CS011、014、015及#1–6原限定VERIFIED不变，无新增确定生产P1/P2。[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍旧2361fbd，tag和资产元数据不变，不含此次修复。仅更新审计文档，未运行项目/API、触发CI或修改main/Issue/release。
+
+
+## 审核记录 028 · 2027-01-01（UTC+8） — Independent fixed-corpus retrieval acceptance
+
+审核对象：main `72de3a35bd1efebd9cc853a2b850a6dec446d182`（相对027向前2、落后0，4文件，仅评测脚本、CI与文档）。独立模型 GPT-6.2 Astra Ultra。[CI53124737064/job164507739161](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53124737064/job/164507739161) Temurin21，94 core+26 stdio+2 eval=122/122，零失败/错误/跳过。新增接入CI的 head-to-head `--self-test` **HEAD_TO_HEAD_SELF_TEST_OK**，真实构建JAR Shield-only smoke 10/10需分页且10/10通过、28/28抽查、10/10固定召回、0工具错误/合成泄漏、估算143298→11229、p95 355.36ms、process-group clean；LLM自检0 API，Stage2 8/8、40/40有限合成锚，112097→3629估算96.76%。
+
+- **CS-008 固定语料离线分页门槛 VERIFIED（整体仍 PARTIAL）**：stage1_head_to_head.py:106–122,479–511独立按冻结raw_log原始UTF-8大小计算逐case预期，不再信任被测summary的redacted_bytes；缺句柄、零/部分读取、错误结果边界有实际CI自测（125–165），全部10个固定样本需要且完成分页。:65–103 对原始行号和内容进行检查，整行掩码只允许PEM标记及源行处于相应私钥块，普通INFO伪掩码负控通过。该实现仅证实固定样本、当前阈值及抽查目标行的门槛；生产按脱敏后的字节数判定（McpProtocolHandler:950–958），临界输入存在合法不压缩的情形，原始字节门槛不是通用等价 oracle；掩码形态/源行归属亦非逐字节独立脱敏、完整页或PEM标记序号证明。更广泛应用应采用独立预期的脱敏后字节与行内容，区分不需分页的正控。原固定语料的缺句柄、少报、伪整行掩码及未执行自测问题通过限定验收。真实同预算盲测三臂、实际usage及成熟第三方Modern独立交互未完成，因此整体不得关闭。
+- SECURITY.md:26–27 已同步实际过滤字段、同JVM append lock边界及历史日志不会自动改写。符合上一轮文档建议，未观察真实数据泄漏，无新的生产源码改动。
+
+CS011/014/015及#1–6原限定验收保留，无新增确定生产P1/P2。现有[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍指向历史2361fbd，tag和资产元数据不变，不包含本轮改进。仅维护审计文档，未运行项目代码/API、改变main/Issue/release或触发CI。
