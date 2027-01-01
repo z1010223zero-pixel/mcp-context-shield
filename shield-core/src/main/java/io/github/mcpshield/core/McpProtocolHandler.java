@@ -1079,7 +1079,7 @@ public final class McpProtocolHandler {
     }
 
     // Saturate before narrowing so the store clamps oversized integers in the right direction.
-    private static int chunkInteger(JsonNode args, String field, int fallback) {
+    private static int saturatedInt(JsonNode args, String field, int fallback) {
         JsonNode value = args == null ? null : args.get(field);
         if (value == null) return fallback;
         if (value.isIntegralNumber() && !value.canConvertToInt()) {
@@ -1092,8 +1092,8 @@ public final class McpProtocolHandler {
         long start = System.nanoTime();
         JsonNode args = params != null ? params.get("arguments") : null;
         String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
-        int startLine = chunkInteger(args, "start_line", 1);
-        int limit = chunkInteger(args, "limit", 60);
+        int startLine = saturatedInt(args, "start_line", 1);
+        int limit = saturatedInt(args, "limit", 60);
 
         EvidenceStore.ReadResult res = store.readChunk(sessionId, upstreamId, handleId, startLine, limit);
         long ms = (System.nanoTime() - start) / 1_000_000L;
@@ -1121,8 +1121,8 @@ public final class McpProtocolHandler {
         String handleId = args != null && args.has("handle_id") ? args.get("handle_id").asText("") : "";
         String query = args != null && args.has("query") ? args.get("query").asText("") : "";
         boolean regex = args != null && args.has("regex") && args.get("regex").asBoolean(false);
-        int contextLines = args != null && args.has("context_lines") ? args.get("context_lines").asInt(2) : 2;
-        int maxMatches = args != null && args.has("max_matches") ? args.get("max_matches").asInt(15) : 15;
+        int contextLines = saturatedInt(args, "context_lines", 2);
+        int maxMatches = saturatedInt(args, "max_matches", 15);
 
         EvidenceStore.SearchResult res = store.search(sessionId, upstreamId, handleId, query, regex, contextLines, maxMatches);
         long ms = (System.nanoTime() - start) / 1_000_000L;
@@ -1157,8 +1157,8 @@ public final class McpProtocolHandler {
         schema.put("type", "object");
         ObjectNode props = schema.putObject("properties");
         props.putObject("handle_id").put("type", "string");
-        props.putObject("start_line").put("type", "integer").put("default", 1);
-        props.putObject("limit").put("type", "integer").put("default", 60);
+        props.putObject("start_line").put("type", "integer").put("minimum", 1).put("default", 1);
+        props.putObject("limit").put("type", "integer").put("minimum", 1).put("maximum", 200).put("default", 60);
         ArrayNode req = schema.putArray("required");
         req.add("handle_id");
         return tool;
@@ -1174,8 +1174,8 @@ public final class McpProtocolHandler {
         props.putObject("handle_id").put("type", "string");
         props.putObject("query").put("type", "string");
         props.putObject("regex").put("type", "boolean").put("default", false);
-        props.putObject("context_lines").put("type", "integer").put("default", 2);
-        props.putObject("max_matches").put("type", "integer").put("default", 15);
+        props.putObject("context_lines").put("type", "integer").put("minimum", 0).put("maximum", 5).put("default", 2);
+        props.putObject("max_matches").put("type", "integer").put("minimum", 1).put("maximum", 50).put("default", 15);
         ArrayNode req = schema.putArray("required");
         req.add("handle_id");
         req.add("query");

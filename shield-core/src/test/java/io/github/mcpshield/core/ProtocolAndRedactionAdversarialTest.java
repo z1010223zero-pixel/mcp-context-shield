@@ -124,6 +124,61 @@ class ProtocolAndRedactionAdversarialTest {
         }
     }
 
+    private JsonNode search(McpProtocolHandler proxy, String handle, String query, Long contextLines, Long maxMatches) throws Exception {
+        StringBuilder args = new StringBuilder();
+        args.append("{\"handle_id\":\"").append(handle).append("\",\"query\":\"").append(query).append("\"");
+        if (contextLines != null) {
+            args.append(",\"context_lines\":").append(contextLines);
+        }
+        if (maxMatches != null) {
+            args.append(",\"max_matches\":").append(maxMatches);
+        }
+        args.append("}");
+        var action = proxy.onClientMessage(call("{\"name\":\"shield_search_output\",\"arguments\":" + args + "}"));
+        assertNull(action.forwardToUpstream());
+        return json.readTree(action.respondToClient()).get("result");
+    }
+
+    @Test
+    void searchContextLinesAndMaxMatchesClampWithoutWrapping() throws Exception {
+        // 60 matches spaced 12 lines apart so match #1 sits at exact L7 with 6 lines before and 5+ after.
+        StringBuilder doc = new StringBuilder();
+        for (int m = 1; m <= 60; m++) {
+            for (int pre = 1; pre <= 6; pre++) {
+                doc.append("pad-pre-").append(m).append("-").append(pre).append("\n");
+            }
+            doc.append("NEEDLE_EVENT_").append(m).append("\n");
+            for (int post = 1; post <= 5; post++) {
+                doc.append("pad-post-").append(m).append("-").append(post).append("\n");
+            }
+        }
+        String id = store.storeRedacted("owner", "up", "logs", doc.toString()).handleId();
+
+        // Defaults: context_lines=2, max_matches=15
+        String defText = search(handler, id, "NEEDLE_EVENT_", null, null).at("/content/0/text").asText();
+        assertTrue(defText.contains("total_matches=60 returned=15]"), defText);
+        assertTrue(defText.contains("--- Match at L7 ---\nL5: pad-pre-1-5\nL6: pad-pre-1-6\nL7: NEEDLE_EVENT_1\nL8: pad-post-1-1\nL9: pad-post-1-2\n"), defText);
+        assertFalse(defText.contains("L4: pad-pre-1-4"), defText);
+
+        // Lower bounds & negative int-wrapping values clamp to context_lines=0, max_matches=1
+        for (long n : new long[]{0L, -1L, -4294967294L}) {
+            String lowText = search(handler, id, "NEEDLE_EVENT_", n, n).at("/content/0/text").asText();
+            assertTrue(lowText.contains("total_matches=60 returned=1]"), "n=" + n + " -> " + lowText);
+            assertTrue(lowText.contains("--- Match at L7 ---\nL7: NEEDLE_EVENT_1\n"), "n=" + n + " -> " + lowText);
+            assertFalse(lowText.contains("L6: pad-pre-1-6"), "n=" + n + " -> " + lowText);
+            assertFalse(lowText.contains("L8: pad-post-1-1"), "n=" + n + " -> " + lowText);
+        }
+
+        // Upper bounds & >Integer.MAX_VALUE values (including 2^31 and 2^32 that wrap on narrowing) clamp to context_lines=5, max_matches=50
+        for (long n : new long[]{50L, Integer.MAX_VALUE, 2147483648L, 4294967296L}) {
+            String hiText = search(handler, id, "NEEDLE_EVENT_", n, n).at("/content/0/text").asText();
+            assertTrue(hiText.contains("total_matches=60 returned=50]"), "n=" + n + " -> " + hiText);
+            assertTrue(hiText.contains("L2: pad-pre-1-2\n") && hiText.contains("L7: NEEDLE_EVENT_1\n") && hiText.contains("L12: pad-post-1-5\n"),
+                    "n=" + n + " -> " + hiText);
+            assertFalse(hiText.contains("L1: pad-pre-1-1"), "n=" + n + " -> " + hiText);
+        }
+    }
+
     @Test
     void unknownForeignAndEvictedHandlesReturnOnlyToolErrors() throws Exception {
         String id = store.storeRedacted("owner", "up", "logs", "private evidence").handleId();

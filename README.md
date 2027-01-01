@@ -89,7 +89,7 @@ mvn package -DskipTests
 ## Operational Notes (`stdio` Shutdown & Oversized `stderr` Guardrails)
 
 - **Shutdown admission freeze & deterministic pending termination**: On shutdown, `StdioProxyRunner` freezes admission of new client requests and virtual tool calls before draining, then emits exactly one `-32099` unknown-outcome JSON-RPC error for each unresolved accepted request (while client stdout remains writable) without auto-retrying.
-- **Bounded `stderr` drain cap**: Normal short diagnostic lines on upstream `stderr` are streamed and redacted continuously. Only when an upstream emits an **unterminated oversized `stderr` line** exceeding the bounded drain cap (`max(16 * maxStderrLineChars, 16384)` chars) does the proxy emit a conservative placeholder and close its `stderr` reader to protect heap memory; exact upstream subprocess behavior when its `stderr` pipe closes depends on the OS and runtime.
+- **Bounded `stderr` drain cap**: Normal short diagnostic lines on upstream `stderr` are streamed and redacted continuously. When an upstream emits an **unterminated oversized `stderr` line** exceeding the drain cap (`max(16 * maxStderrLineChars, 16384)` chars), the proxy emits a single conservative placeholder and continues discarding the remaining `stderr` stream to protect heap memory without immediately closing the upstream pipe (total discarded I/O is not bounded, and normal `stderr` forwarding does not resume afterward).
 
 ## Documentation
 
