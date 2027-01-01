@@ -3,6 +3,7 @@ package io.github.mcpshield.core;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.error.YAMLException;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,6 +14,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Immutable configuration for MCP Context Shield v0.1.
@@ -34,7 +37,18 @@ public record ShieldConfig(
 ) {
     public static final int DEFAULT_MAX_SUMMARY_BYTES = JvmLogCompressor.DEFAULT_MAX_SUMMARY_BYTES;
 
+    // Keep the runner's minimum and leave room for its 16x drain limit.
+    public static int normalizeStderrLineChars(int chars) {
+        return Math.clamp(chars, 64, Integer.MAX_VALUE / 16);
+    }
+
     public ShieldConfig {
+        // Bound seconds before EvidenceStore adds the TTL to the current Instant.
+        if (cacheTtlSeconds > Long.MAX_VALUE / 1000) {
+            throw new IllegalArgumentException("cacheTtlSeconds exceeds millisecond range");
+        }
+        cacheTtlSeconds = Math.max(1, cacheTtlSeconds);
+        cacheMaxBytes = Math.max(1024, cacheMaxBytes);
         maxSummaryBytes = Math.max(JvmLogCompressor.MIN_SUMMARY_BYTES, maxSummaryBytes);
     }
 
@@ -117,13 +131,22 @@ public record ShieldConfig(
         return Path.of(trimmed);
     }
 
-    @SuppressWarnings("unchecked")
     public static ShieldConfig loadYaml(Path path) throws IOException {
-        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        LoaderOptions options = new LoaderOptions();
+        options.setAllowDuplicateKeys(false);
+        Yaml yaml = new Yaml(new SafeConstructor(options));
         try (InputStream in = Files.newInputStream(path)) {
-            Map<String, Object> map = yaml.load(in);
-            if (map == null) {
+            Object root = yaml.load(in);
+            if (root == null) {
                 return defaults();
+            }
+            if (!(root instanceof Map<?, ?> map)) {
+                throw new IOException("Expected a YAML mapping");
+            }
+            for (Object key : map.keySet()) {
+                if (!(key instanceof String name) || !FIELDS.contains(name)) {
+                    throw new IOException("Unknown configuration field");
+                }
             }
             ShieldConfig d = defaults();
             boolean strictMode = boolVal(map, "strictMode", d.strictMode());
@@ -136,55 +159,75 @@ public record ShieldConfig(
             long ttl = longVal(map, "cacheTtlSeconds", d.cacheTtlSeconds());
             long maxBytes = longVal(map, "cacheMaxBytes", d.cacheMaxBytes());
             List<String> bizPrefixes = listVal(map, "businessPackagePrefixes", d.businessPackagePrefixes());
-            String statsPath = strVal(map, "statsLogPath", d.statsLogPath());
+            String statsPath = map.get("statsLogPath") == null ? null : strVal(map, "statsLogPath", null);
             int maxSummaryBytes = intVal(map, "maxSummaryBytes", d.maxSummaryBytes());
             return new ShieldConfig(
                     strictMode, failClosed, thresholdBytes,
                     execAllow, execDeny, compAllow,
                     prefix, ttl, maxBytes, bizPrefixes, statsPath, maxSummaryBytes
             );
+        } catch (YAMLException | IllegalArgumentException e) {
+            // Parser messages can include source lines containing credentials.
+            throw new IOException("Invalid YAML or configuration value");
         }
     }
 
-    private static boolean boolVal(Map<String, Object> m, String k, boolean def) {
-        Object v = m.get(k);
-        return v instanceof Boolean b ? b : def;
+    private static final Set<String> FIELDS = Set.of(
+            "strictMode", "failClosedOnUnsupportedContent", "thresholdBytes", "executeAllowlist",
+            "executeDenylist", "compressAllowlist", "virtualToolPrefix", "cacheTtlSeconds",
+            "cacheMaxBytes", "businessPackagePrefixes", "statsLogPath", "maxSummaryBytes");
+
+    private static boolean boolVal(Map<?, ?> m, String k, boolean def) throws IOException {
+        if (!m.containsKey(k)) return def;
+        if (m.get(k) instanceof Boolean b) return b;
+        throw new IOException("Expected boolean for " + k);
     }
 
-    private static int intVal(Map<String, Object> m, String k, int def) {
-        Object v = m.get(k);
-        return v instanceof Number n ? n.intValue() : def;
+    private static int intVal(Map<?, ?> m, String k, int def) throws IOException {
+        long value = longVal(m, k, def);
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+            throw new IOException("Out of range: " + k);
+        }
+        return (int) value;
     }
 
-    private static long longVal(Map<String, Object> m, String k, long def) {
+    private static long longVal(Map<?, ?> m, String k, long def) throws IOException {
+        if (!m.containsKey(k)) return def;
         Object v = m.get(k);
-        return v instanceof Number n ? n.longValue() : def;
+        if (v instanceof Integer i) return i;
+        if (v instanceof Long l) return l;
+        throw new IOException("Expected an in-range integer for " + k);
     }
 
-    private static String strVal(Map<String, Object> m, String k, String def) {
-        Object v = m.get(k);
-        return v instanceof String s ? s : def;
+    private static String strVal(Map<?, ?> m, String k, String def) throws IOException {
+        if (!m.containsKey(k)) return def;
+        if (m.get(k) instanceof String s) return s;
+        throw new IOException("Expected string for " + k);
     }
 
-    private static Set<String> setVal(Map<String, Object> m, String k, Set<String> def) {
-        Object v = m.get(k);
-        if (v instanceof List<?> list) {
-            Set<String> out = new LinkedHashSet<>();
-            for (Object item : list) {
-                if (item != null) {
-                    out.add(item.toString());
+    private static Set<String> setVal(Map<?, ?> m, String k, Set<String> def) throws IOException {
+        if (!m.containsKey(k)) return def;
+        Set<String> out = new LinkedHashSet<>();
+        for (String name : listVal(m, k, List.of())) {
+            // Check syntax only. Execution and compression still require exact matches.
+            if (!k.equals("executeDenylist")) {
+                try {
+                    Pattern.compile(name);
+                } catch (PatternSyntaxException e) {
+                    throw new IOException("Invalid pattern in " + k);
                 }
             }
-            return Collections.unmodifiableSet(out);
+            out.add(name);
         }
-        return def;
+        return Collections.unmodifiableSet(out);
     }
 
-    private static List<String> listVal(Map<String, Object> m, String k, List<String> def) {
-        Object v = m.get(k);
-        if (v instanceof List<?> list) {
-            return list.stream().filter(java.util.Objects::nonNull).map(Object::toString).toList();
+    private static List<String> listVal(Map<?, ?> m, String k, List<String> def) throws IOException {
+        if (!m.containsKey(k)) return def;
+        if (!(m.get(k) instanceof List<?> list)
+                || list.stream().anyMatch(item -> !(item instanceof String s) || s.isBlank())) {
+            throw new IOException("Expected nonblank strings for " + k);
         }
-        return def;
+        return list.stream().map(String.class::cast).toList();
     }
 }
