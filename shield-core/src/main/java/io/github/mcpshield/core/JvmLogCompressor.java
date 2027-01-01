@@ -699,46 +699,82 @@ public final class JvmLogCompressor {
         boolean cause;
         boolean business;
         boolean concrete;
+        int unresolvedEventCount;
 
         DownstreamEvidence(String[] lines) {
             final int context = 6;
             int lastSignal = -context - 1;
             var endpoints = new ArrayDeque<Integer>();
+            boolean inDownstreamEvent = false;
+            boolean currentEventResolved = false;
             boolean inStack = false;
             boolean keptFrame = false;
             for (int i = 0; i < lines.length; i++) {
                 String line = lines[i];
+                boolean isNewRecord = NEW_LOG_RECORD_HEADER.matcher(line).find();
                 boolean signal = DOWNSTREAM.matcher(line).find();
                 boolean endpoint = ENDPOINT.matcher(line).find();
+                boolean nested = CAUSED_BY.matcher(line).find();
+
+                // CS-014: Close prior downstream event on any new timestamped log record so unrelated
+                // subsequent exceptions cannot resolve an earlier isolated gateway/timeout symptom.
+                if (isNewRecord) {
+                    if (inDownstreamEvent && !currentEventResolved) {
+                        unresolvedEventCount++;
+                    }
+                    inDownstreamEvent = false;
+                    currentEventResolved = false;
+                    inStack = false;
+                    keptFrame = false;
+                    if (!signal) {
+                        lastSignal = -context - 1;
+                    }
+                }
+
                 while (!endpoints.isEmpty() && i - endpoints.getFirst() > context) {
                     endpoints.removeFirst();
                 }
                 if (endpoint) endpoints.addLast(i);
-                if (signal) {
-                    lastSignal = i;
-                    endpoints.forEach(chain.lines::set);
-                }
-                boolean nested = CAUSED_BY.matcher(line).find();
-                if (signal || (nested && (inStack || i - lastSignal <= context))) {
+                if (nested && inDownstreamEvent && (inStack || i - lastSignal <= context)) {
                     chain.lines.set(i);
-                    cause |= nested;
-                    if (nested) concrete = CONCRETE_CAUSE.matcher(line).find();
+                    cause = true;
+                    if (CONCRETE_CAUSE.matcher(line).find()) {
+                        concrete = true;
+                        currentEventResolved = true;
+                    }
+                    if (signal) {
+                        lastSignal = i;
+                    }
                     keptFrame = false;
                     inStack = true;
-                } else if (endpoint && i - lastSignal <= context) {
+                } else if (signal) {
+                    if (!inDownstreamEvent) {
+                        inDownstreamEvent = true;
+                        currentEventResolved = false;
+                    }
+                    lastSignal = i;
+                    endpoints.forEach(chain.lines::set);
                     chain.lines.set(i);
-                } else if (inStack) {
+                    keptFrame = false;
+                    inStack = true;
+                } else if (endpoint && inDownstreamEvent && i - lastSignal <= context) {
+                    chain.lines.set(i);
+                } else if (inStack && inDownstreamEvent) {
                     Matcher stack = STACK_FRAME.matcher(line);
                     if (stack.find()) {
                         if (!keptFrame && isBusinessFrame(stack.group(1))) {
                             chain.lines.set(i);
                             keptFrame = true;
                             business = true;
+                            currentEventResolved = true;
                         }
                     } else if (!line.stripLeading().startsWith("... ")) {
                         inStack = false;
                     }
                 }
+            }
+            if (inDownstreamEvent && !currentEventResolved) {
+                unresolvedEventCount++;
             }
         }
     }
@@ -1041,6 +1077,7 @@ public final class JvmLogCompressor {
 
         boolean insufficientEvidence = faults.truncated
                 || faults.unresolvedStartupEventCount > 0
+                || http.unresolvedEventCount > 0
                 || dump.incomplete
                 || (downstream && !http.concrete && !http.business && !faults.oom && exceptionBlocks.isEmpty())
                 || (!faults.oom && !http.business && !hasCausedByChain && !hasLockContention && exceptionBlocks.isEmpty());
@@ -1092,6 +1129,7 @@ public final class JvmLogCompressor {
         int remainingBodyBytes = effectiveMaxBytes - utf8Length(headerStr) - utf8Length(footerStr);
         StringBuilder body = new StringBuilder();
         boolean anyBudgetOmission = false;
+        boolean omissionNoticeEmitted = false;
 
         boolean hasAnyEvidence = !faults.anchorGroups.isEmpty() || !faults.pauses.isEmpty()
                 || faults.unknownDurationGcCount > 0 || faults.incompleteGcStartCount > 0
@@ -1100,20 +1138,30 @@ public final class JvmLogCompressor {
                 || !threadStateCounts.isEmpty() || !jvmSignals.isEmpty();
 
         if (remainingBodyBytes > 0) {
-            // Only suppress a singleton anchor from Failure Evidence when its stack chain actually fits in budget.
+            // CS-011: Only suppress a singleton anchor from Failure Evidence if we ACTUALLY reserve its
+            // exact chain bytes up front so GC/Deadlock/Downstream sections can NEVER starve it out.
             String chainsHeader = "\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n";
+            int reservedChainBytes = 0;
+            int chainReserveForNotice = 90;
             int projectedChainBytes = utf8Length(chainsHeader);
             for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
                 ExceptionBlock blk = exceptionBlocks.get(idx);
+                if (blk.singletonAnchors().isEmpty()) {
+                    continue;
+                }
                 String fullEntry = "--- Chain #" + (idx + 1) + " ---\n" + blk.fullText() + "\n";
                 int fullEntryBytes = utf8Length(fullEntry);
-                if (!blk.singletonAnchors().isEmpty() && projectedChainBytes + fullEntryBytes + 160 <= remainingBodyBytes) {
+                int needed = (reservedChainBytes == 0 ? utf8Length(chainsHeader) : 0)
+                        + fullEntryBytes + chainReserveForNotice;
+                if (projectedChainBytes + fullEntryBytes + chainReserveForNotice <= remainingBodyBytes - reservedChainBytes) {
                     for (AnchorGroup g : blk.singletonAnchors()) {
                         g.emittedInStack = true;
                     }
+                    reservedChainBytes += needed;
                     projectedChainBytes += fullEntryBytes;
                 }
             }
+            remainingBodyBytes -= reservedChainBytes;
 
             // Priority 1: OOM / Spring Boot Failure Evidence (deduplicated, counted, prioritized)
             boolean hadPendingAnchors = faults.hasUnemittedAnchors();
@@ -1121,8 +1169,9 @@ public final class JvmLogCompressor {
             if (!failureSection.isEmpty()) {
                 body.append(failureSection);
                 remainingBodyBytes -= utf8Length(failureSection);
-                if (failureSection.contains("due to summary budget")) {
+                if (failureSection.contains("due to summary budget]\n")) {
                     anyBudgetOmission = true;
+                    omissionNoticeEmitted = true;
                 }
             } else if (hadPendingAnchors) {
                 anyBudgetOmission = true;
@@ -1137,8 +1186,9 @@ public final class JvmLogCompressor {
                     if (!gcSection.isEmpty()) {
                         body.append(gcSection);
                         remainingBodyBytes -= utf8Length(gcSection);
-                        if (gcSection.contains("due to summary budget")) {
+                        if (gcSection.contains("due to summary budget]\n")) {
                             anyBudgetOmission = true;
+                            omissionNoticeEmitted = true;
                         }
                     } else {
                         anyBudgetOmission = true;
@@ -1158,8 +1208,9 @@ public final class JvmLogCompressor {
                 if (!cycle.isEmpty()) {
                     body.append(cycle);
                     remainingBodyBytes -= utf8Length(cycle);
-                    if (cycle.contains("omitted")) {
+                    if (cycle.contains("... [omitted evidence]\n")) {
                         anyBudgetOmission = true;
+                        omissionNoticeEmitted = true;
                     }
                 } else {
                     anyBudgetOmission = true;
@@ -1172,8 +1223,9 @@ public final class JvmLogCompressor {
                 if (!blocked.isEmpty()) {
                     body.append(blocked);
                     remainingBodyBytes -= utf8Length(blocked);
-                    if (blocked.contains("omitted")) {
+                    if (blocked.contains("... [omitted evidence]\n")) {
                         anyBudgetOmission = true;
+                        omissionNoticeEmitted = true;
                     }
                 } else {
                     anyBudgetOmission = true;
@@ -1183,10 +1235,18 @@ public final class JvmLogCompressor {
             String chain = (downstream && remainingBodyBytes > 0)
                     ? http.chain.render("Downstream HTTP / RPC Failures", lines, remainingBodyBytes)
                     : "";
-            if (downstream && (chain.isEmpty() || chain.contains("omitted"))) {
-                anyBudgetOmission = true;
+            if (downstream) {
+                if (chain.isEmpty()) {
+                    anyBudgetOmission = true;
+                } else if (chain.contains("... [omitted evidence]\n")) {
+                    anyBudgetOmission = true;
+                    omissionNoticeEmitted = true;
+                }
             }
             remainingBodyBytes -= utf8Length(chain);
+
+            // Release the reserved chain bytes now that Priority 3 (Exception & Caused-By Chains) renders.
+            remainingBodyBytes += reservedChainBytes;
 
             // Priority 3: Exception & Caused-By Chains (fallback to compact cause-only lines before dropping whole chain)
             if (!exceptionBlocks.isEmpty()) {
@@ -1215,6 +1275,7 @@ public final class JvmLogCompressor {
                             used += compactBytes;
                             emittedChains++;
                             anyBudgetOmission = true;
+                            omissionNoticeEmitted = true;
                             continue;
                         }
                         omittedChains += (exceptionBlocks.size() - idx);
@@ -1228,6 +1289,7 @@ public final class JvmLogCompressor {
                             sec.append(notice);
                             used += utf8Length(notice);
                             noticeAppended = true;
+                            omissionNoticeEmitted = true;
                         }
                     }
                     if (emittedChains > 0 || noticeAppended) {
@@ -1275,6 +1337,9 @@ public final class JvmLogCompressor {
                     if (!clipped.isEmpty()) {
                         body.append(clipped);
                         remainingBodyBytes -= utf8Length(clipped);
+                        if (clipped.contains("due to summary budget]\n")) {
+                            omissionNoticeEmitted = true;
+                        }
                     }
                     anyBudgetOmission = true;
                 }
@@ -1309,6 +1374,7 @@ public final class JvmLogCompressor {
                             sec.append(notice);
                             used += utf8Length(notice);
                             noticeAppended = true;
+                            omissionNoticeEmitted = true;
                         }
                     }
                     if (emittedSigs > 0 || noticeAppended) {
@@ -1350,27 +1416,29 @@ public final class JvmLogCompressor {
                     if (!clipped.isEmpty()) {
                         body.append(clipped);
                         remainingBodyBytes -= utf8Length(clipped);
+                        if (clipped.contains("due to summary budget]\n")) {
+                            omissionNoticeEmitted = true;
+                        }
                     }
                     anyBudgetOmission = true;
                 }
             }
         }
 
-        if (remainingBodyBytes <= 0 && hasAnyEvidence) {
+        if (remainingBodyBytes <= 0 && hasAnyEvidence && body.isEmpty()) {
             anyBudgetOmission = true;
         }
-        if (anyBudgetOmission && !body.toString().contains("omitted") && !body.toString().contains("truncated")) {
+        if (anyBudgetOmission && !omissionNoticeEmitted) {
             String genericOmission = "\n... [additional evidence omitted due to summary budget]\n";
             if (utf8Length(genericOmission) <= remainingBodyBytes) {
                 body.append(genericOmission);
                 remainingBodyBytes -= utf8Length(genericOmission);
+                omissionNoticeEmitted = true;
             }
         }
 
         String finalSummary = headerStr + body + footerStr;
-        boolean missingOmissionMarker = anyBudgetOmission
-                && !finalSummary.contains("omitted")
-                && !finalSummary.contains("truncated");
+        boolean missingOmissionMarker = anyBudgetOmission && !omissionNoticeEmitted;
         if (utf8Length(finalSummary) > effectiveMaxBytes || missingOmissionMarker) {
             // Compact fallback for extremely tight budgets (including 512B) that ALWAYS preserves
             // omission notice, top root-cause line when space allows, and strict cached/uncached handle contract.

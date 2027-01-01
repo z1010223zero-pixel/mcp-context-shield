@@ -160,17 +160,24 @@ class OfficialSdkClientE2eTest {
                     "shield_read_chunk",
                     Map.of("handle_id", handleId, "start_line", 41, "limit", 5)
             ));
+            assertFalse(Boolean.TRUE.equals(chunkRes.isError()),
+                    "shield_read_chunk returned error for handle_id=" + handleId);
             String chunkText = ((McpSchema.TextContent) chunkRes.content().get(0)).text();
-            assertTrue(chunkText.contains("L41: java.lang.IllegalStateException: e2e-outer"));
-            assertTrue(chunkText.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 45000ms"));
+            String chunkStatus = "isError=" + chunkRes.isError() + ", len=" + chunkText.length()
+                    + ", handle=" + handleId + ", head=" + chunkText.substring(0, Math.min(48, chunkText.length())).replace("\n", " ");
+            assertTrue(chunkText.contains("L41: java.lang.IllegalStateException: e2e-outer"), chunkStatus);
+            assertTrue(chunkText.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 45000ms"), chunkStatus);
 
             // 5. Official SDK virtual shield_search_output -> exact match at L43
             McpSchema.CallToolResult searchRes = client.callTool(new McpSchema.CallToolRequest(
                     "shield_search_output",
                     Map.of("handle_id", handleId, "query", "SocketTimeoutException")
             ));
+            assertFalse(Boolean.TRUE.equals(searchRes.isError()),
+                    "shield_search_output returned error for handle_id=" + handleId);
             String searchText = ((McpSchema.TextContent) searchRes.content().get(0)).text();
-            assertTrue(searchText.contains("Match at L43"));
+            assertTrue(searchText.contains("Match at L43"),
+                    "isError=" + searchRes.isError() + ", len=" + searchText.length() + ", handle=" + handleId);
         }
 
         // 6. Verify cross-line PEM private key on upstream stderr was redacted before reaching client

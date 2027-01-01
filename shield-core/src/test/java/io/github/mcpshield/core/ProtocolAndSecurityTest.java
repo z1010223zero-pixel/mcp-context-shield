@@ -2315,4 +2315,103 @@ class ProtocolAndSecurityTest {
         assertFalse(ucSummary.contains("shield_read_chunk"));
         assertFalse(ucSummary.contains("shield_search_output"));
     }
+
+    @Test
+    void cs015OpaqueHandleIdRedactionCompatibilityAndFullRoundTrip(@TempDir Path tmp) throws Exception {
+        RedactionEngine redactor = new RedactionEngine();
+
+        // 1. Prove old-style hex handles containing a CN_MOBILE digit run WERE mangled by egress redaction
+        var oldMangled = redactor.redactText("handle_id: ev_a13812345678b9c0\n");
+        assertTrue(oldMangled.redactionCount() > 0);
+        assertTrue(oldMangled.redactedText().contains("[REDACTED:CN_MOBILE]"));
+
+        // 2. Verify 10,000 generated opaque handles NEVER trigger any redaction rule
+        for (int i = 0; i < 10_000; i++) {
+            String h = EvidenceStore.defaultHandleIdGenerator();
+            assertTrue(h.matches("^ev_[a-p]{20}$"), "Unexpected opaque handle format: " + h);
+            var check = redactor.redactText("handle_id: " + h + "\n");
+            assertEquals(0, check.redactionCount(), "Generated handle triggered redaction: " + h);
+            assertEquals("handle_id: " + h + "\n", check.redactedText());
+        }
+
+        // 3. End-to-end McpProtocolHandler round-trip with deterministic handle supplier + final-byte stats check
+        Path statsFile = tmp.resolve("cs015-stats.jsonl");
+        ShieldConfig cfg = new ShieldConfig(
+                true, false, 512,
+                Set.of(), Set.of(), Set.of("fetch_log"),
+                "shield_", 60L, 1024 * 1024L,
+                List.of("com.erp."), statsFile.toString(), 4096
+        );
+        java.util.concurrent.atomic.AtomicReference<Instant> nowRef =
+                new java.util.concurrent.atomic.AtomicReference<>(Instant.parse("2027-01-01T00:00:00Z"));
+        Clock clock = new Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return nowRef.get(); }
+        };
+        String deterministicHandle = "ev_abcdefghijklmnopqrst";
+        EvidenceStore store = new EvidenceStore(
+                cfg.cacheTtlSeconds(), cfg.cacheMaxBytes(), clock,
+                EvidenceStore.DEFAULT_MAX_QUERY_LENGTH,
+                EvidenceStore.DEFAULT_SEARCH_STEP_BUDGET,
+                EvidenceStore.DEFAULT_SEARCH_TIMEOUT_MS,
+                () -> deterministicHandle
+        );
+        McpProtocolHandler handler = new McpProtocolHandler(
+                cfg, redactor, store,
+                new JvmLogCompressor(cfg.businessPackagePrefixes(), cfg.maxSummaryBytes()),
+                new StatsLogger(statsFile), "sess-cs015", "up-cs015"
+        );
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_log\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        StringBuilder log = new StringBuilder();
+        for (int i = 1; i <= 40; i++) {
+            log.append("2027-01-01 00:00:01 INFO [main] filler line ").append(i).append("\n");
+        }
+        log.append("java.lang.IllegalStateException: cs015-outer\n");
+        log.append("    at com.erp.Service.call(Service.java:10)\n");
+        log.append("Caused by: java.net.SocketTimeoutException: Read timed out after 45000ms\n");
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_log\",\"arguments\":{}}}");
+        com.fasterxml.jackson.databind.node.ObjectNode upResp = new ObjectMapper().createObjectNode();
+        upResp.put("jsonrpc", "2.0");
+        upResp.put("id", 2);
+        upResp.putObject("result").putArray("content").addObject().put("type", "text").put("text", log.toString());
+
+        String clientResp = handler.onUpstreamMessage(new ObjectMapper().writeValueAsString(upResp)).respondToClient();
+        String summaryText = new ObjectMapper().readTree(clientResp).path("result").path("content").get(0).path("text").asText();
+        String extractedHandle = summaryText.lines()
+                .filter(l -> l.startsWith("handle_id: "))
+                .findFirst().orElseThrow()
+                .substring("handle_id: ".length()).trim();
+        assertEquals(deterministicHandle, extractedHandle, "Presented handle must match stored key verbatim");
+
+        // Verify stats.jsonl recorded exact final post-redaction summary bytes
+        String statsLine = Files.readString(statsFile).trim();
+        int recordedOutBytes = new ObjectMapper().readTree(statsLine).path("outBytes").asInt();
+        assertEquals(summaryText.getBytes(java.nio.charset.StandardCharsets.UTF_8).length, recordedOutBytes);
+
+        // Verify shield_read_chunk & shield_search_output round-trip with exact line anchors
+        String readReq = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_read_chunk\",\"arguments\":{\"handle_id\":\"" + extractedHandle + "\",\"start_line\":41,\"limit\":3}}}";
+        var readRes = handler.onClientMessage(readReq);
+        var readNode = new ObjectMapper().readTree(readRes.respondToClient());
+        assertFalse(readNode.path("result").path("isError").asBoolean(false));
+        String chunkText = readNode.path("result").path("content").get(0).path("text").asText();
+        assertTrue(chunkText.contains("L41: java.lang.IllegalStateException: cs015-outer"));
+        assertTrue(chunkText.contains("L43: Caused by: java.net.SocketTimeoutException: Read timed out after 45000ms"));
+
+        String searchReq = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shield_search_output\",\"arguments\":{\"handle_id\":\"" + extractedHandle + "\",\"query\":\"SocketTimeoutException\"}}}";
+        var searchRes = handler.onClientMessage(searchReq);
+        var searchNode = new ObjectMapper().readTree(searchRes.respondToClient());
+        assertFalse(searchNode.path("result").path("isError").asBoolean(false));
+        assertTrue(searchNode.path("result").path("content").get(0).path("text").asText().contains("Match at L43"));
+
+        // Verify session isolation & TTL expiration still hold cleanly on opaque handles
+        assertEquals(EvidenceStore.Status.ACCESS_DENIED,
+                store.readChunk("other-session", "up-cs015", extractedHandle, 1, 5).status());
+        nowRef.set(nowRef.get().plusSeconds(61));
+        assertEquals(EvidenceStore.Status.HANDLE_EXPIRED,
+                store.readChunk("sess-cs015", "up-cs015", extractedHandle, 1, 5).status());
+    }
 }

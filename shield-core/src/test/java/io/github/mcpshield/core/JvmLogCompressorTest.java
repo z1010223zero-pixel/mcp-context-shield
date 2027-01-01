@@ -547,4 +547,64 @@ class JvmLogCompressorTest {
         assertTrue(mixedRes.summaryText().contains("L3: [2026-06-01T10:00:02.000+0000][info][gc,start] GC(11)"));
         assertTrue(mixedRes.summaryText().contains("L4: [2026-06-01T10:00:03.000+0000][info][gc] GC(12)"));
     }
+
+    // --- Audit #023 / #024 fixes: CS-011 mixed-section contention & CS-014 downstream event ownership ---
+
+    @Test
+    void cs011MixedOomAndDenseGcUnder1024ByteBudgetNeverDropsOomAnchorAndTracksOmissionExplicitly() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("java.lang.OutOfMemoryError: Java heap space\n");
+        sb.append("    at com.erp.billing.InvoiceBatch.run(InvoiceBatch.java:77)\n");
+        for (int i = 1; i <= 80; i++) {
+            sb.append("[2026-06-01T10:00:").append(String.format("%02d", i % 60))
+                    .append(".000+0000][info][gc] GC(").append(i)
+                    .append(") Pause Full (G1 Compaction Pause) 900M->800M(1024M) ")
+                    .append(600 + i).append("ms\n");
+        }
+
+        JvmLogCompressor bounded = new JvmLogCompressor(List.of("com.erp."), 1024);
+        var out = bounded.compress(sb.toString(), "ev_abcdefghijklmnopqrst", 0, "shield_read_chunk", "shield_search_output");
+        int outBytes = out.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(outBytes <= 1024, "Mixed OOM+GC summary must stay <= 1024 bytes, got " + outBytes);
+        assertTrue(out.summaryText().contains("L1: java.lang.OutOfMemoryError: Java heap space"),
+                "OOM anchor must NOT be starved out by competing GC section:\n" + out.summaryText());
+        assertTrue(out.summaryText().contains("due to summary budget]") || out.summaryText().contains("due to max_summary_bytes budget]"),
+                "Budget omission notice must be explicitly emitted:\n" + out.summaryText());
+
+        // Prose containing the word "omitted" must NOT suppress our explicit budget omission notice
+        String proseWithOmittedWord = "java.lang.OutOfMemoryError: omitted fields in payload\n".repeat(120);
+        JvmLogCompressor minBudget = new JvmLogCompressor(List.of("com.erp."), 512);
+        var proseOut = minBudget.compress(proseWithOmittedWord, "ev_abcdefghijklmnopqrst", 0, "shield_read_chunk", "shield_search_output");
+        assertTrue(proseOut.summaryText().getBytes(StandardCharsets.UTF_8).length <= 512);
+        assertTrue(proseOut.summaryText().contains("due to summary budget]")
+                        || proseOut.summaryText().contains("due to max_summary_bytes budget]"),
+                "Log prose word 'omitted' must NOT suppress real budget omission marker:\n" + proseOut.summaryText());
+    }
+
+    @Test
+    void cs014DownstreamEventOwnershipResetsAcrossTimestampedRecords() {
+        // Negative control: isolated HTTP 503 gateway symptom followed within 6 lines by an unrelated timestamped exception
+        String isolatedThenUnrelated = """
+                2026-06-01 10:00:00.100 WARN [gateway-1] HTTP 503 Service Unavailable upstream=https://pay.example.test/charge
+                2026-06-01 10:00:01.200 ERROR [worker-2] java.lang.IllegalStateException: background cache refresh failed
+                    at com.erp.cache.CacheRefresher.sync(CacheRefresher.java:42)
+                Caused by: java.io.IOException: disk quota exceeded
+                """;
+        var negRes = summarize(isolatedThenUnrelated);
+        assertTrue(negRes.insufficientEvidence(),
+                "Unrelated subsequent timestamped exception must NOT resolve an earlier isolated HTTP 503 symptom:\n" + negRes.summaryText());
+        assertTrue(negRes.summaryText().contains("INSUFFICIENT_EVIDENCE_WARNING"));
+
+        // Positive control: continuous single-chain HTTP 503 + business frame + Caused by
+        String singleChain = """
+                2026-06-01 10:00:00.100 ERROR [http-nio-8080-exec-1] HTTP 503 Service Unavailable upstream=https://pay.example.test/charge
+                    at com.erp.payment.PaymentClient.charge(PaymentClient.java:88)
+                Caused by: java.net.SocketTimeoutException: read timed out
+                """;
+        var posRes = summarize(singleChain);
+        assertFalse(posRes.insufficientEvidence(),
+                "Continuous single-chain HTTP 503 with business frame and Caused by must remain resolved:\n" + posRes.summaryText());
+        assertTrue(posRes.summaryText().contains("L1: 2026-06-01 10:00:00.100 ERROR [http-nio-8080-exec-1] HTTP 503"));
+        assertTrue(posRes.summaryText().contains("L3: Caused by: java.net.SocketTimeoutException: read timed out"));
+    }
 }

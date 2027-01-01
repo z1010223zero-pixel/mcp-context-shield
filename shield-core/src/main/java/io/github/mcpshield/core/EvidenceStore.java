@@ -11,7 +11,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import java.security.SecureRandom;
+import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -154,6 +156,30 @@ public final class EvidenceStore {
     private final int maxQueryLength;
     private final long searchStepBudget;
     private final long searchTimeoutMs;
+    private final Supplier<String> handleIdSupplier;
+
+    private static final SecureRandom HANDLE_RANDOM = new SecureRandom();
+    private static final char[] OPAQUE_HANDLE_ALPHABET = "abcdefghijklmnop".toCharArray();
+
+    /**
+     * Generates a redaction-safe opaque handle ID ("ev_" + 20 lowercase letters from [a-p], 80 bits of entropy).
+     * Contains zero digits and zero token/URL punctuation so egress redaction rules (e.g. CN_MOBILE, CN_ID_CARD,
+     * JWT, AWS/GitHub/Slack/SK tokens) can never mangle a generated handle in summary output (CS-015).
+     */
+    public static String defaultHandleIdGenerator() {
+        byte[] raw = new byte[10];
+        HANDLE_RANDOM.nextBytes(raw);
+        char[] out = new char[23];
+        out[0] = 'e';
+        out[1] = 'v';
+        out[2] = '_';
+        for (int i = 0; i < raw.length; i++) {
+            int b = raw[i] & 0xFF;
+            out[3 + i * 2] = OPAQUE_HANDLE_ALPHABET[(b >>> 4) & 0x0F];
+            out[4 + i * 2] = OPAQUE_HANDLE_ALPHABET[b & 0x0F];
+        }
+        return new String(out);
+    }
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     private final Set<String> evictedHandles = new LinkedHashSet<>();
     private final Set<String> expiredHandles = new LinkedHashSet<>();
@@ -169,12 +195,20 @@ public final class EvidenceStore {
 
     public EvidenceStore(long ttlSeconds, long maxBytes, Clock clock,
                          int maxQueryLength, long searchStepBudget, long searchTimeoutMs) {
+        this(ttlSeconds, maxBytes, clock, maxQueryLength, searchStepBudget, searchTimeoutMs,
+                EvidenceStore::defaultHandleIdGenerator);
+    }
+
+    public EvidenceStore(long ttlSeconds, long maxBytes, Clock clock,
+                         int maxQueryLength, long searchStepBudget, long searchTimeoutMs,
+                         Supplier<String> handleIdSupplier) {
         this.ttlSeconds = Math.max(1L, ttlSeconds);
         this.maxBytes = Math.max(1024L, maxBytes);
         this.clock = clock;
         this.maxQueryLength = Math.max(8, maxQueryLength);
         this.searchStepBudget = Math.max(256L, searchStepBudget);
         this.searchTimeoutMs = Math.max(10L, searchTimeoutMs);
+        this.handleIdSupplier = Objects.requireNonNull(handleIdSupplier, "handleIdSupplier");
     }
 
     /**
@@ -191,7 +225,7 @@ public final class EvidenceStore {
             return new StoreResult(Status.OVER_CAPACITY, null, bytes, maxBytes);
         }
 
-        String handleId = "ev_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        String handleId = handleIdSupplier.get();
         List<String> lines = List.of(normalized.split("\n", -1));
         Instant expiresAt = clock.instant().plusSeconds(ttlSeconds);
 

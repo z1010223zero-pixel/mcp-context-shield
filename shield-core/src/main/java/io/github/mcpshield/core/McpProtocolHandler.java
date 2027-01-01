@@ -984,12 +984,13 @@ public final class McpProtocolHandler {
             totalRedactions += redactor.redactJsonTree(envelope);
         }
 
-        int outBytes = summary.getBytes(StandardCharsets.UTF_8).length;
+        String finalSummary = textItem.path("text").asText();
+        int outBytes = finalSummary.getBytes(StandardCharsets.UTF_8).length;
         String actionLabel = handleId != null ? "COMPRESSED" : "COMPRESSED_OVER_CAPACITY";
         stats.record(sessionId, safeProtocol(), safeToolName, actionLabel,
                 rawBytes, outBytes,
                 StatsLogger.estimateTokens(scrubbedText),
-                StatsLogger.estimateTokens(summary),
+                StatsLogger.estimateTokens(finalSummary),
                 totalRedactions, latencyMs);
         return toJson(envelope);
     }

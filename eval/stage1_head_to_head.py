@@ -34,7 +34,7 @@ from typing import Any
 
 
 ANCHOR_RE = re.compile(r"L(\d+)")
-HANDLE_RE = re.compile(r"handle_id:\s*(ev_[a-f0-9]+)")
+HANDLE_RE = re.compile(r"handle_id:\s*(ev_[a-zA-Z0-9_-]+)")
 
 EXPECTED_CASE_IDS = (
     "case1_midlog_caused_by",
