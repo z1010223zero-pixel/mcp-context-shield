@@ -78,6 +78,19 @@ public final class RedactionEngine {
                     + ")(?=%7B|%5B)"
     );
 
+    // Prefer the last @ within the authority. Keep the fallback for raw delimiters
+    // in logged passwords, but don't mistake host:port or an IPv6 literal for userinfo.
+    private static final String USER_INFO =
+            "([^\\s:/@?#;\\[\\]\"]+:(?!\\d+[;/?#])(?:[^\\s/?#\"]+|[^\\s\"]+))(@)";
+    // Scope user= to JDBC URLs so GC timing fields and ordinary user names survive.
+    private static final String JDBC_PROPERTY_VALUE =
+            "(?i)([?;&](?:user|password)=)(?!\\[REDACTED:|['\"])[^\\s\"<>&;]+";
+    private static final Pattern JDBC_PROPERTY = Pattern.compile(JDBC_PROPERTY_VALUE);
+
+    // An embedded quote in once-escaped JSON has three backslashes, a delimiter has one.
+    private static final String ESCAPED_VALUE_UNIT =
+            "(?:\\x5c{3}\"|[^\"\\\\\\r\\n]|\\\\[^\"\\r\\n])";
+
     private static final List<Rule> RULES = List.of(
             // 1. Complete multi-line PEM private keys MUST run first and preserve exact newline count.
             new Rule(
@@ -139,18 +152,22 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "JDBC_URL_CREDENTIAL",
-                    Pattern.compile("(?i)(jdbc:[a-z0-9:]+//)([^\\s:/@]+:[^\\s@]+)(@)"),
+                    Pattern.compile("(?i)(jdbc:[a-z0-9:]+//)" + USER_INFO),
                     false
             ),
             new Rule(
                     "URI_CREDENTIAL",
-                    // The colon in a JDBC placeholder is not a user/password separator.
-                    Pattern.compile("(?i)([a-z][a-z0-9+.-]*://(?!\\[REDACTED:JDBC_URL_CREDENTIAL\\]@)[^\\s:/@]+:)([^\\s@]+)(@)"),
+                    Pattern.compile("(?i)([a-z][a-z0-9+.-]*://)" + USER_INFO),
+                    false
+            ),
+            new Rule(
+                    "JDBC_PROPERTIES",
+                    Pattern.compile("(?i)\\bjdbc:[^\\s\"<>]*?" + JDBC_PROPERTY_VALUE + "[^\\s\"<>]*"),
                     false
             ),
             new Rule(
                     "KV_SECRET_ESCAPED_JSON",
-                    Pattern.compile("(?i)(?<!REDACTED:)(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\")(\\s*:\\s*\\\\\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\\\\\")((?:[^\"\\\\\\r\\n]|\\\\[^\"\\r\\n]){4,})(\\\\\")"),
+                    Pattern.compile("(?i)(?<!REDACTED:)(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\")(\\s*:\\s*\\\\\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\\\\\")(" + ESCAPED_VALUE_UNIT + "{4,}+)(\\\\\")"),
                     false
             ),
             new Rule(
@@ -178,7 +195,7 @@ public final class RedactionEngine {
             // fail closed to end of line without ever swallowing legitimate closed fields or adjacent business evidence.
             new Rule(
                     "KV_SECRET_ESCAPED_JSON_UNCLOSED",
-                    Pattern.compile("(?i)(?<!REDACTED:)(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\")(\\s*:\\s*\\\\\")(?!\\[REDACTED:)((?:[^\"\\\\\\r\\n]|\\\\[^\"\\r\\n])++\\\\?|\\\\)(?=\\r|\\n|$)()"),
+                    Pattern.compile("(?i)(?<!REDACTED:)(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\")(\\s*:\\s*\\\\\")(?!\\[REDACTED:)(" + ESCAPED_VALUE_UNIT + "++\\\\?|\\\\)(?=\\r|\\n|$)()"),
                     false
             ),
             new Rule(
@@ -1082,6 +1099,7 @@ public final class RedactionEngine {
             return preserved.toString();
         }
         return switch (rule.name()) {
+            case "JDBC_PROPERTIES" -> JDBC_PROPERTY.matcher(matcher.group()).replaceAll("$1[REDACTED:KV_SECRET]");
             case "BEARER_TOKEN", "BASIC_AUTH", "HTTP_SECRET_HEADER" ->
                     matcher.group(1) + "[REDACTED:" + rule.name() + "]";
             case "JDBC_URL_CREDENTIAL", "URI_CREDENTIAL" ->
