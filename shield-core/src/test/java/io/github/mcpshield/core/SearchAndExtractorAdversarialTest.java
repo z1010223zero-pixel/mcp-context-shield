@@ -216,4 +216,67 @@ class SearchAndExtractorAdversarialTest {
         assertTrue(output.insufficientEvidence());
         assertExactLines(log, output.summaryText());
     }
+
+    @Test
+    void ninthStackChainCountsOnceAndPreservesGlobalFlagsAcrossSimpleNestedAndSuppressed() {
+        StringBuilder prefix = new StringBuilder();
+        for (int n = 1; n <= 8; n++) {
+            prefix.append("java.lang.IllegalStateException: generic failure ").append(n).append("\n")
+                    .append("    at org.springframework.web.Dispatcher.handle(Dispatcher.java:").append(n).append(")\n")
+                    .append("noise separator ").append(n).append("\n");
+        }
+
+        // Case A: 9th simple chain (no Caused by, no business frame) -> exactly 1 omitted, flags stay false
+        String simpleLog = prefix + """
+                java.lang.RuntimeException: ninth simple
+                    at org.springframework.web.Dispatcher.handle(Dispatcher.java:99)
+                """;
+        var simpleOut = compressor.compress(simpleLog, "ev_aaaaaaaaaaaaaaaaaaaa", 0, "shield_read_chunk", "shield_search_output", 8192);
+        assertTrue(simpleOut.summaryText().contains("handle_id: ev_aaaaaaaaaaaaaaaaaaaa"));
+        assertTrue(simpleOut.summaryText().contains("--- Chain #8 ---"));
+        assertFalse(simpleOut.summaryText().contains("--- Chain #9 ---"));
+        assertTrue(simpleOut.summaryText().contains("... [omitted 1 exception chain(s) due to summary budget]"), simpleOut.summaryText());
+        assertFalse(simpleOut.hasCausedByChain());
+        assertFalse(simpleOut.hasBusinessStack());
+        assertTrue(simpleOut.summaryText().contains("L1: java.lang.IllegalStateException: generic failure 1"));
+        assertTrue(simpleOut.summaryText().contains("L22: java.lang.IllegalStateException: generic failure 8"));
+
+        // Case B: 9th nested Caused-by chain with business frame -> still counts as exactly 1 omitted chain, sets global flags
+        String nestedLog = prefix + """
+                java.lang.RuntimeException: ninth outer
+                    at org.springframework.web.Dispatcher.handle(Dispatcher.java:90)
+                Caused by: java.sql.SQLException: ninth mid cause
+                    at com.erp.order.LedgerService.commit(LedgerService.java:42)
+                Caused by: java.net.SocketTimeoutException: ninth root cause
+                    at java.base/java.net.SocketInputStream.read(SocketInputStream.java:10)
+                """;
+        var nestedOut = compressor.compress(nestedLog, "ev_bbbbbbbbbbbbbbbbbbbb", 0, "shield_read_chunk", "shield_search_output", 8192);
+        assertTrue(nestedOut.summaryText().contains("handle_id: ev_bbbbbbbbbbbbbbbbbbbb"));
+        assertTrue(nestedOut.summaryText().contains("--- Chain #8 ---"));
+        assertFalse(nestedOut.summaryText().contains("--- Chain #9 ---"));
+        assertTrue(nestedOut.summaryText().contains("... [omitted 1 exception chain(s) due to summary budget]"), nestedOut.summaryText());
+        assertTrue(nestedOut.hasCausedByChain());
+        assertTrue(nestedOut.hasBusinessStack());
+        assertTrue(nestedOut.summaryText().contains("has_caused_by_chain=true"));
+        assertTrue(nestedOut.summaryText().contains("has_business_stack=true"));
+        assertTrue(nestedOut.summaryText().contains("L1: java.lang.IllegalStateException: generic failure 1"));
+        assertTrue(nestedOut.summaryText().contains("L22: java.lang.IllegalStateException: generic failure 8"));
+
+        // Case C: 9th suppressed-only chain -> counts as exactly 1 omitted chain, does NOT set has_caused_by_chain=true
+        String suppressedLog = prefix + """
+                java.lang.RuntimeException: ninth suppressed outer
+                    at org.springframework.web.Dispatcher.handle(Dispatcher.java:91)
+                \tSuppressed: java.io.IOException: close failed
+                \t    at org.springframework.web.Dispatcher.close(Dispatcher.java:92)
+                """;
+        var suppressedOut = compressor.compress(suppressedLog, "ev_cccccccccccccccccccc", 0, "shield_read_chunk", "shield_search_output", 8192);
+        assertTrue(suppressedOut.summaryText().contains("handle_id: ev_cccccccccccccccccccc"));
+        assertTrue(suppressedOut.summaryText().contains("--- Chain #8 ---"));
+        assertFalse(suppressedOut.summaryText().contains("--- Chain #9 ---"));
+        assertTrue(suppressedOut.summaryText().contains("... [omitted 1 exception chain(s) due to summary budget]"), suppressedOut.summaryText());
+        assertFalse(suppressedOut.hasCausedByChain());
+        assertFalse(suppressedOut.hasBusinessStack());
+        assertTrue(suppressedOut.summaryText().contains("L1: java.lang.IllegalStateException: generic failure 1"));
+        assertTrue(suppressedOut.summaryText().contains("L22: java.lang.IllegalStateException: generic failure 8"));
+    }
 }

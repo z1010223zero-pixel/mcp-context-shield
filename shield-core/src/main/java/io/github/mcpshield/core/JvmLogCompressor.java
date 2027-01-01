@@ -970,40 +970,51 @@ public final class JvmLogCompressor {
 
             if (looksLikeStackStart) {
                 totalExceptionBlocksSeen++;
-                if (exceptionBlocks.size() < 8) {
-                    StringBuilder block = new StringBuilder();
-                    StringBuilder compactCause = new StringBuilder();
-                    List<AnchorGroup> blockAnchors = new ArrayList<>();
-                    int blockStart = lineNo;
+                boolean renderBlock = exceptionBlocks.size() < 8;
+                if (CAUSED_BY.matcher(line).find()) {
+                    hasCausedByChain = true;
+                }
+                StringBuilder block = renderBlock ? new StringBuilder() : null;
+                StringBuilder compactCause = renderBlock ? new StringBuilder() : null;
+                List<AnchorGroup> blockAnchors = renderBlock ? new ArrayList<>() : null;
+                int blockStart = lineNo;
+                if (renderBlock) {
                     String headText = "L" + lineNo + ": " + faults.stackLine(lines, i, blockAnchors);
                     block.append(headText);
                     compactCause.append(headText);
-                    int j = i + 1;
-                    int nonBizKeptInCause = 0;
-                    int foldedFramework = 0;
-                    int foldedStart = -1;
+                }
+                int j = i + 1;
+                int nonBizKeptInCause = 0;
+                int foldedFramework = 0;
+                int foldedStart = -1;
 
-                    while (j < totalLines && !http.chain.lines.get(j)) {
-                        String next = lines[j];
-                        int nextNo = j + 1;
-                        boolean causedBy = CAUSED_BY.matcher(next).find();
-                        Matcher sfM = STACK_FRAME.matcher(next);
-                        if (causedBy || SUPPRESSED.matcher(next).find()) {
+                while (j < totalLines && !http.chain.lines.get(j)) {
+                    String next = lines[j];
+                    int nextNo = j + 1;
+                    boolean causedBy = CAUSED_BY.matcher(next).find();
+                    Matcher sfM = STACK_FRAME.matcher(next);
+                    if (causedBy || SUPPRESSED.matcher(next).find()) {
+                        hasCausedByChain |= causedBy;
+                        if (renderBlock) {
                             if (foldedFramework > 0) {
                                 block.append("\n  ... [folded ").append(foldedFramework)
                                         .append(" framework frames L").append(foldedStart).append("-L").append(nextNo - 1).append("]");
                                 foldedFramework = 0;
                                 foldedStart = -1;
                             }
-                            hasCausedByChain |= causedBy;
                             nonBizKeptInCause = 0;
                             String causeText = "L" + nextNo + ": " + faults.stackLine(lines, j, blockAnchors);
                             block.append("\n").append(causeText);
                             compactCause.append("\n").append(causeText);
-                            j++;
-                        } else if (sfM.find()) {
-                            String clsMethod = sfM.group(1);
-                            boolean isBiz = isBusinessFrame(clsMethod);
+                        }
+                        j++;
+                    } else if (sfM.find()) {
+                        String clsMethod = sfM.group(1);
+                        boolean isBiz = isBusinessFrame(clsMethod);
+                        if (isBiz) {
+                            hasBusinessStack = true;
+                        }
+                        if (renderBlock) {
                             boolean isFw = isFrameworkFrame(clsMethod);
                             if (isBiz) {
                                 if (foldedFramework > 0) {
@@ -1012,7 +1023,6 @@ public final class JvmLogCompressor {
                                     foldedFramework = 0;
                                     foldedStart = -1;
                                 }
-                                hasBusinessStack = true;
                                 block.append("\nL").append(nextNo).append(": ").append(trimUtf8(next, 220));
                             } else if (!isFw && nonBizKeptInCause < 2) {
                                 if (foldedFramework > 0) {
@@ -1029,13 +1039,15 @@ public final class JvmLogCompressor {
                                 }
                                 foldedFramework++;
                             }
-                            j++;
-                        } else if (next.trim().startsWith("... ") && next.trim().endsWith("more")) {
-                            j++;
-                        } else {
-                            break;
                         }
+                        j++;
+                    } else if (next.trim().startsWith("... ") && next.trim().endsWith("more")) {
+                        j++;
+                    } else {
+                        break;
                     }
+                }
+                if (renderBlock) {
                     if (foldedFramework > 0) {
                         block.append("\n  ... [folded ").append(foldedFramework)
                                 .append(" framework frames L").append(foldedStart).append("-L").append(j).append("]");
@@ -1044,15 +1056,15 @@ public final class JvmLogCompressor {
                     compactCause.append("\n  ... [omitted stack frames in L").append(blockStart)
                             .append("-L").append(j).append(" due to summary budget]");
                     exceptionBlocks.add(new ExceptionBlock(block.toString(), compactCause.toString(), blockAnchors));
-
-                    for (int k = i; k < j; k++) {
-                        if (JVM_SIGNAL.matcher(lines[k]).find()) {
-                            hasJvmSignal = true;
-                        }
-                    }
-                    i = j;
-                    continue;
                 }
+
+                for (int k = i; k < j; k++) {
+                    if (JVM_SIGNAL.matcher(lines[k]).find()) {
+                        hasJvmSignal = true;
+                    }
+                }
+                i = j;
+                continue;
             }
 
             // Standalone JVM / operational signal lines (including mid-log!)
