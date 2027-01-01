@@ -267,3 +267,15 @@ CS008仍PARTIAL，#1–6 CLOSED与其他旧问题限定VERIFIED不变。仅维�
 - **CS-014 P2 OPEN — downstream event ownership.** JvmLogCompressor:703–740 的6行邻近窗口不随独立时间戳记录清零；另一事件的Caused by可被当作前一孤立HTTP 503/timeout证据，1042–1046的全局concrete/business判断可消掉不足提示。最新EXTRACTOR_CONTRACTS:48–56已明确邻近不证明请求身份，这是合理边界，但不足提示仍需按记录/链归属。补孤立网关症状后紧邻无关异常负控及同一连续调用链正控，保留邻近证据但不可借用原因消除不确定性。未观察实际误诊。死锁节按文档仅保留JVM报告和参与者证据，不独立验证等待图环。
 
 CS008仍PARTIAL（真实同预算三臂/真实Modern客户端/usage），#1–6继续CLOSED。仅维护文档、不创建Issue或发布，不批准整体Stage2。
+
+
+## 审核记录 024 · 2027-01-01（UTC+8） — preview release and CI regression gate
+
+审核对象：main `2361fbdfcbb0c94d7a6449eeff1b79ec49b6eab3`（相对023 +2/-0，仅README与两份示例配置，生产/测试源码未改）。独立模型 GPT-6.2 Astra Ultra。[CI 53091889503/job164405061823](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53091889503/job/164405061823) **FAILURE**：Temurin21 core73/73，stdio25/26（21 subprocess和4 CLI通过），实际执行99、通过98、失败1；eval2未执行，shaded package与真实JAR Stage1 smoke均跳过。OfficialSdkClientE2eTest:131–156已通过真实Classic SDK握手、目录、summary含L43及提取句柄；:158–164的read_chunk返回未含期望L41，后续L43、search及stderr断言未执行。CI日志只显示断言false，不提供有界结果状态，不能确定该次是缓存错误、返回截断、句柄问题或其他原因。源码未改也不能直接证明是偶发无害。
+
+[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview) release506145032，annotated tag 17d2b49c5f675548cdcfeda5550cf920cdebd46d 指向本次SHA，发布05:02:57Z晚于该失败CI结束05:02:52Z。JAR981935028/6704826B metadata SHA256 749a45d3c194dc11ca34941cc3071dfedba51e8bb583dfb4bb04da6a966ce26b；sums981935044/104B metadata SHA256 3f83e3dee0a83b83efa8367976786f513cddb896c815367b79ce91a28284b01f。未独立下载/执行预发布附件，也无本SHA成功package smoke证据。README及release称Linux CI pass不适用于该tag。建议更正范围、待修复及新的全套验收通过后再发后续预览，不改写现有tag。
+
+- **CS-015 P1 OPEN — generated evidence handle round-trip integrity.** 当前CI已证明官方Classic客户端的检索链不完整。静态核对生成句柄→缓存键→摘要最终隐私过滤→分页精确索引路径（EvidenceStore:194,207; JvmLogCompressor:1052; McpProtocolHandler:972–994,1069–1093）还发现一类合法生成句柄与输出过滤规则不相容的情况：呈现的句柄可能不同于保存的键，正常检索失败。此为明确静态可达功能缺陷、与CI失败相容，但没有当次返回值证据证明为唯一根因。应采用与过滤契约相容的opaque ID编码、注入确定性ID来源覆盖边界，不关闭或弱化对上游文本的隐私过滤；对完整summary回传精确ID、read_chunk无错误及原始行锚、search精确匹配做端到端回归，并单独验证TTL/容量/会话隔离。失败诊断只记录有限状态不记录原文。真实Classic链、全套测试、package及实际候选JAR smoke须重新实际通过。统计也应以最终输出字节为准而非过滤前字符串。未观察真实凭据泄漏。
+- **CS-008 PARTIAL；CS-011余P2 PARTIAL；CS-014 P2 OPEN**：相关源码/测试均未改，维持原门槛。历史绿色5813b17 CI上的8组合成样本112097→3621（估算96.77%）包含固定read_chunk成本，40/40是指定证据行摘要与读取块匹配、8/8含6个正例与2个拒判负控，零泄漏仅内建合成标记。README现列9720为自制固定25行首尾基线（每组1215，未给真实竞品/模型检索机会），2个拒判样本的基线MISS按固定规则赋值，并不是模型误诊。不能外推实际账单/模型准确率/普适安全。两份示例配置仅模板，不能据此确认Claude/Cursor/OpenCode真实客户端或成熟Modern验证。历史CI通过不能替代本SHA验收。
+
+CS012/013及旧#1–6限定结案不变。仅维护独立审计文档；本轮未执行代码、API、触发CI或修改发布。
