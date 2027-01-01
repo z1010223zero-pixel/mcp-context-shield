@@ -281,7 +281,7 @@ public final class StdioProxyRunner {
 
         // 1. Upstream stderr -> Bounded logical-line reader -> Stateful cross-line redactor -> Proxy stderr
         // Oversized stderr lines drop their remainder in O(1) memory until newline (never emitted as separate lines),
-        // cleanly recovering the next real line; unterminated floods exceeding stderrDrainCap stop reading safely.
+        // cleanly recovering the next real line; beyond stderrDrainCap discard without further parsing.
         Thread stderrPump = Thread.ofVirtual().name("mcp-shield-stderr").start(() -> {
             try (BufferedReader errReader = new BufferedReader(
                     new InputStreamReader(upstream.getErrorStream(), StandardCharsets.UTF_8))) {
@@ -299,6 +299,8 @@ public final class StdioProxyRunner {
                         proxyErr.println("[upstream-stderr] [REDACTED:UNTERMINATED_OVERSIZED_STDERR_LINE_OMITTED] "
                                 + "[truncated unterminated oversized stderr line after "
                                 + bounded.totalCharsRead() + " chars; suppressing further stderr]");
+                        // Closing the pipe here can break a healthy peer's writes before it replies.
+                        errReader.transferTo(java.io.Writer.nullWriter());
                         break;
                     }
                     if (bounded.oversized()) {
@@ -341,8 +343,11 @@ public final class StdioProxyRunner {
                     } else {
                         String redactedNonJson = nonJsonStdoutRedactor.redactStreamLine(line);
                         if (!line.trim().startsWith("{")) {
-                            proxyErr.println("[mcp-shield] Ignored non-JSON upstream stdout line: "
-                                    + (redactedNonJson.length() > 160 ? redactedNonJson.substring(0, 160) + "..." : redactedNonJson));
+                            // Keep only simple INFO event names after streaming redaction.
+                            // Arbitrary parse failures can contain unlabeled credentials.
+                            String event = redactedNonJson.matches("INFO [a-z][a-zA-Z_]{0,63}")
+                                    ? ": " + redactedNonJson : "";
+                            proxyErr.println("[mcp-shield] Ignored non-JSON upstream stdout line" + event);
                         }
                     }
                 }
@@ -519,6 +524,7 @@ public final class StdioProxyRunner {
             }
             int exitCode = upstream.isAlive() ? 137 : upstream.exitValue();
             stdinCloser.join(200L);
+            clientInPump.join(200L);
 
             // 4. Wait bounded time for stdout/stderr pumps to finish draining
             upstreamOutPump.join(graceShutdownMs);
