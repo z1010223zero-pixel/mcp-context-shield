@@ -60,7 +60,9 @@ public final class JvmLogCompressor {
     private static final Pattern LEGACY_OUTER_DURATION = Pattern.compile(
             "(?i),\\s*(\\d{1,12}(?:\\.\\d{1,12})?)\\s*(ms|s|secs?)\\s*$");
     private static final Pattern UNIFIED_GC_EVENT = Pattern.compile(
-            "(?i)\\bGC\\(\\d+\\)\\s+Pause\\s+(?:Young|Full|Remark|Cleanup|Mixed)\\b");
+            "(?i)\\bGC\\((\\d+)\\)\\s+Pause\\s+(?:Young|Full|Remark|Cleanup|Mixed)\\b");
+    private static final Pattern UNIFIED_GC_START_TAG = Pattern.compile(
+            "(?i)\\[[^\\]]*\\bgc,start\\b[^\\]]*\\]");
     private static final Pattern UNIFIED_TAIL_DURATION = Pattern.compile(
             "(?i)(?:^|\\s)(\\d{1,12}(?:\\.\\d{1,12})?)\\s*(ms|s|secs?)\\s*$");
     private static final Pattern DURATION = Pattern.compile(
@@ -119,7 +121,9 @@ public final class JvmLogCompressor {
     private final List<String> businessPackagePrefixes;
     private final int maxSummaryBytes;
 
-    record GcPauseParse(double ms, String sourceFormat, boolean matchedEvent) {}
+    record GcPauseParse(double ms, String sourceFormat, boolean matchedEvent, boolean startEvent, String gcId) {}
+
+    private record ExceptionBlock(String fullText, String compactCauseText, List<AnchorGroup> singletonAnchors) {}
 
     private static final class AnchorGroup {
         final String content;
@@ -158,8 +162,10 @@ public final class JvmLogCompressor {
         final Map<Integer, String> pauseSourceByIndex = new LinkedHashMap<>();
         final BitSet timedPauses = new BitSet();
         final List<Integer> unknownGcIndices = new ArrayList<>();
+        final List<Integer> unclosedGcStartIndices = new ArrayList<>();
         int spikeCount;
         int unknownDurationGcCount;
+        int incompleteGcStartCount;
         boolean oom;
         boolean startup;
         boolean hasStartupConcreteCause;
@@ -171,6 +177,8 @@ public final class JvmLogCompressor {
             // Keep the longest pauses, preferring earlier lines on equal durations.
             var longest = new PriorityQueue<>(Comparator.comparingDouble(Pause::ms)
                     .thenComparingInt(p -> -p.index()));
+
+            Map<String, Integer> pendingGcStartLineById = new LinkedHashMap<>();
 
             boolean inStartupChain = false;
             boolean inFailureBanner = false;
@@ -206,20 +214,33 @@ public final class JvmLogCompressor {
 
                 GcPauseParse gc = parseGcPause(cleaned);
                 if (gc.matchedEvent()) {
-                    if (gc.ms() >= 0) {
-                        timedPauses.set(i);
-                        if (gc.ms() > SPIKE_MS) {
-                            spikeCount++;
-                            longest.add(new Pause(i, gc.ms(), gc.sourceFormat()));
-                            if (longest.size() > MAX_SPIKES) {
-                                longest.remove();
+                    timedPauses.set(i);
+                    if (gc.startEvent()) {
+                        if (gc.gcId() != null) {
+                            Integer prevStart = pendingGcStartLineById.put(gc.gcId(), i);
+                            if (prevStart != null) {
+                                unclosedGcStartIndices.add(prevStart);
                             }
+                        } else {
+                            unclosedGcStartIndices.add(i);
                         }
                     } else {
-                        timedPauses.set(i);
-                        unknownDurationGcCount++;
-                        if (unknownGcIndices.size() < MAX_UNKNOWN_GC_SHOWN) {
-                            unknownGcIndices.add(i);
+                        if (gc.gcId() != null) {
+                            pendingGcStartLineById.remove(gc.gcId());
+                        }
+                        if (gc.ms() >= 0) {
+                            if (gc.ms() > SPIKE_MS) {
+                                spikeCount++;
+                                longest.add(new Pause(i, gc.ms(), gc.sourceFormat()));
+                                if (longest.size() > MAX_SPIKES) {
+                                    longest.remove();
+                                }
+                            }
+                        } else {
+                            unknownDurationGcCount++;
+                            if (unknownGcIndices.size() < MAX_UNKNOWN_GC_SHOWN) {
+                                unknownGcIndices.add(i);
+                            }
                         }
                     }
                 }
@@ -235,7 +256,7 @@ public final class JvmLogCompressor {
                             currentStartupHasConcreteCause = false;
                             hintPending = false;
                         }
-                    } else if (isNewRecord && !isBannerStart && !isTopLevelBeanFailure) {
+                    } else if (isNewRecord) {
                         if (!currentStartupHasConcreteCause) {
                             unresolvedStartupEventCount++;
                         }
@@ -264,13 +285,6 @@ public final class JvmLogCompressor {
                     inFailureBanner = true;
                     addAnchor(i, cleaned, 2);
                 } else if (isTopLevelBeanFailure) {
-                    if (inStartupChain && isNewRecord && currentStartupHasConcreteCause) {
-                        // Previous startup chain already resolved; treat new timestamped bean failure as a distinct event.
-                        inStartupChain = false;
-                        inFailureBanner = false;
-                        currentStartupHasConcreteCause = false;
-                        hintPending = false;
-                    }
                     if (!inStartupChain) {
                         startup = true;
                         startupEventCount++;
@@ -313,6 +327,11 @@ public final class JvmLogCompressor {
                 unresolvedStartupEventCount++;
             }
 
+            if (!pendingGcStartLineById.isEmpty()) {
+                unclosedGcStartIndices.addAll(pendingGcStartLineById.values());
+            }
+            incompleteGcStartCount = unclosedGcStartIndices.size();
+
             for (Pause pause : longest) {
                 pauses.set(pause.index());
                 pauseSourceByIndex.put(pause.index(), pause.sourceFormat());
@@ -331,16 +350,41 @@ public final class JvmLogCompressor {
             }
         }
 
-        String stackLine(String[] lines, int index) {
+        String stackLine(String[] lines, int index, List<AnchorGroup> blockAnchors) {
             AnchorGroup group = firstIndexToGroup.get(index);
             if (group != null && group.count == 1) {
-                group.emittedInStack = true;
+                if (blockAnchors != null) {
+                    blockAnchors.add(group);
+                }
                 return trimUtf8(lines[index], MAX_ANCHOR_LINE_BYTES);
             }
             if (anchors.get(index)) {
                 return trimUtf8(lines[index], MAX_ANCHOR_LINE_BYTES);
             }
             return trimUtf8(lines[index], 240);
+        }
+
+        String topPriorityAnchorLine(int maxBytes) {
+            AnchorGroup best = null;
+            for (AnchorGroup g : anchorGroups.values()) {
+                if (best == null || g.priority > best.priority
+                        || (g.priority == best.priority && g.firstIndex < best.firstIndex)) {
+                    best = g;
+                }
+            }
+            if (best == null || maxBytes < 24) {
+                return "";
+            }
+            String formatted = formatAnchorGroup(best);
+            if (utf8Length(formatted) <= maxBytes) {
+                return formatted;
+            }
+            String prefix = "L" + (best.firstIndex + 1) + ": ";
+            int avail = maxBytes - utf8Length(prefix) - 1;
+            if (avail < 16) {
+                return "";
+            }
+            return prefix + trimUtf8(best.content, avail) + "\n";
         }
 
         boolean hasUnemittedAnchors() {
@@ -410,14 +454,16 @@ public final class JvmLogCompressor {
                 emittedCount++;
             }
 
+            boolean noticeAppended = false;
             if (omittedGroups > 0) {
                 String notice = "... [omitted " + omittedGroups + " additional anchor group(s), "
                         + omittedLines + " line(s) due to summary budget]\n";
                 if (usedBytes + utf8Length(notice) <= maxBytes) {
                     sb.append(notice);
+                    noticeAppended = true;
                 }
             }
-            return emittedCount > 0 || omittedGroups > 0 ? sb.toString() : "";
+            return emittedCount > 0 || noticeAppended ? sb.toString() : "";
         }
 
         private static String formatAnchorGroup(AnchorGroup g) {
@@ -430,7 +476,7 @@ public final class JvmLogCompressor {
         }
 
         String renderGcSection(String[] lines, int maxBytes) {
-            if (pauses.isEmpty() && unknownDurationGcCount == 0) {
+            if (pauses.isEmpty() && unknownDurationGcCount == 0 && incompleteGcStartCount == 0) {
                 return "";
             }
             StringBuilder sb = new StringBuilder();
@@ -453,30 +499,38 @@ public final class JvmLogCompressor {
                         + pauses.cardinality() + " of " + spikeCount
                         + "; duration_source: " + srcDesc + ")\n";
                 if (utf8Length(header) < maxBytes) {
-                    sb.append(header);
-                    usedBytes += utf8Length(header);
+                    StringBuilder part = new StringBuilder(header);
+                    int partBytes = utf8Length(header);
+                    int emittedPauses = 0;
                     int omittedPauses = 0;
                     int reserve = 80;
                     for (int i = pauses.nextSetBit(0); i >= 0; i = pauses.nextSetBit(i + 1)) {
                         String entry = "L" + (i + 1) + ": " + trimUtf8(lines[i], MAX_ANCHOR_LINE_BYTES) + "\n";
                         int entryBytes = utf8Length(entry);
                         boolean more = pauses.nextSetBit(i + 1) >= 0;
-                        if (usedBytes + entryBytes + (more ? reserve : 0) > maxBytes) {
+                        if (usedBytes + partBytes + entryBytes + (more ? reserve : 0) > maxBytes) {
                             omittedPauses++;
                             while ((i = pauses.nextSetBit(i + 1)) >= 0) {
                                 omittedPauses++;
                             }
                             break;
                         }
-                        sb.append(entry);
-                        usedBytes += entryBytes;
+                        part.append(entry);
+                        partBytes += entryBytes;
+                        emittedPauses++;
                     }
+                    boolean noticeAppended = false;
                     if (omittedPauses > 0) {
                         String notice = "... [omitted " + omittedPauses + " GC spike line(s) due to summary budget]\n";
-                        if (usedBytes + utf8Length(notice) <= maxBytes) {
-                            sb.append(notice);
-                            usedBytes += utf8Length(notice);
+                        if (usedBytes + partBytes + utf8Length(notice) <= maxBytes) {
+                            part.append(notice);
+                            partBytes += utf8Length(notice);
+                            noticeAppended = true;
                         }
+                    }
+                    if (emittedPauses > 0 || noticeAppended) {
+                        sb.append(part);
+                        usedBytes += partBytes;
                     }
                 }
             }
@@ -484,16 +538,47 @@ public final class JvmLogCompressor {
             if (unknownDurationGcCount > 0) {
                 String unknownHeader = "\n## GC Events With Indeterminate Duration (duration=unknown, count="
                         + unknownDurationGcCount + ")\n";
-                if (usedBytes + utf8Length(unknownHeader) <= maxBytes) {
-                    sb.append(unknownHeader);
-                    usedBytes += utf8Length(unknownHeader);
+                if (usedBytes + utf8Length(unknownHeader) < maxBytes) {
+                    StringBuilder part = new StringBuilder(unknownHeader);
+                    int partBytes = utf8Length(unknownHeader);
+                    int emitted = 0;
                     for (int idx : unknownGcIndices) {
                         String entry = "L" + (idx + 1) + ": " + trimUtf8(lines[idx], MAX_ANCHOR_LINE_BYTES) + "\n";
-                        if (usedBytes + utf8Length(entry) > maxBytes) {
+                        if (usedBytes + partBytes + utf8Length(entry) > maxBytes) {
                             break;
                         }
-                        sb.append(entry);
-                        usedBytes += utf8Length(entry);
+                        part.append(entry);
+                        partBytes += utf8Length(entry);
+                        emitted++;
+                    }
+                    if (emitted > 0) {
+                        sb.append(part);
+                        usedBytes += partBytes;
+                    }
+                }
+            }
+
+            if (incompleteGcStartCount > 0) {
+                String unclosedHeader = "\n## Unclosed GC Start Events (missing_end, count="
+                        + incompleteGcStartCount + ")\n";
+                if (usedBytes + utf8Length(unclosedHeader) < maxBytes) {
+                    StringBuilder part = new StringBuilder(unclosedHeader);
+                    int partBytes = utf8Length(unclosedHeader);
+                    int emitted = 0;
+                    int shown = Math.min(MAX_UNKNOWN_GC_SHOWN, unclosedGcStartIndices.size());
+                    for (int k = 0; k < shown; k++) {
+                        int idx = unclosedGcStartIndices.get(k);
+                        String entry = "L" + (idx + 1) + ": " + trimUtf8(lines[idx], MAX_ANCHOR_LINE_BYTES) + "\n";
+                        if (usedBytes + partBytes + utf8Length(entry) > maxBytes) {
+                            break;
+                        }
+                        part.append(entry);
+                        partBytes += utf8Length(entry);
+                        emitted++;
+                    }
+                    if (emitted > 0) {
+                        sb.append(part);
+                        usedBytes += partBytes;
                     }
                 }
             }
@@ -669,7 +754,7 @@ public final class JvmLogCompressor {
      */
     static GcPauseParse parseGcPause(String line) {
         if (line == null || line.isEmpty()) {
-            return new GcPauseParse(-1, "none", false);
+            return new GcPauseParse(-1, "none", false, false, null);
         }
 
         Matcher legacy = LEGACY_GC_OPEN.matcher(line);
@@ -693,43 +778,47 @@ public final class JvmLogCompressor {
                 }
             }
             if (!closed) {
-                return new GcPauseParse(-1, "unknown", true);
+                return new GcPauseParse(-1, "unknown", true, false, null);
             }
             Matcher outerDur = LEGACY_OUTER_DURATION.matcher(outerContent.toString());
             if (!outerDur.find()) {
-                return new GcPauseParse(-1, "unknown", true);
+                return new GcPauseParse(-1, "unknown", true, false, null);
             }
-            return new GcPauseParse(toMillis(outerDur.group(1), outerDur.group(2)), "legacy-outer", true);
+            return new GcPauseParse(toMillis(outerDur.group(1), outerDur.group(2)), "legacy-outer", true, false, null);
         }
 
         Matcher unified = UNIFIED_GC_EVENT.matcher(line);
         if (unified.find()) {
+            String gcId = unified.group(1);
             String tail = line.substring(unified.end());
             if (tail.indexOf('[') >= 0 || tail.indexOf(']') >= 0) {
-                return new GcPauseParse(-1, "unknown", true);
+                return new GcPauseParse(-1, "unknown", true, false, gcId);
             }
             Matcher allDurations = DURATION.matcher(tail);
             int count = 0;
             while (allDurations.find()) {
                 count++;
                 if (count > 1) {
-                    return new GcPauseParse(-1, "unknown", true);
+                    return new GcPauseParse(-1, "unknown", true, false, gcId);
                 }
             }
+            if (count == 0 && UNIFIED_GC_START_TAG.matcher(line).find()) {
+                return new GcPauseParse(-1, "unified-start", true, true, gcId);
+            }
             if (count != 1) {
-                return new GcPauseParse(-1, "unknown", true);
+                return new GcPauseParse(-1, "unknown", true, false, gcId);
             }
             Matcher endDur = UNIFIED_TAIL_DURATION.matcher(tail);
             if (!endDur.find()) {
-                return new GcPauseParse(-1, "unknown", true);
+                return new GcPauseParse(-1, "unknown", true, false, gcId);
             }
-            return new GcPauseParse(toMillis(endDur.group(1), endDur.group(2)), "unified-tail", true);
+            return new GcPauseParse(toMillis(endDur.group(1), endDur.group(2)), "unified-tail", true, false, gcId);
         }
 
         if (GC_EVENT.matcher(line).find()) {
-            return new GcPauseParse(-1, "unknown", true);
+            return new GcPauseParse(-1, "unknown", true, false, null);
         }
-        return new GcPauseParse(-1, "none", false);
+        return new GcPauseParse(-1, "none", false, false, null);
     }
 
     private static double toMillis(String value, String unit) {
@@ -780,7 +869,7 @@ public final class JvmLogCompressor {
         String firstTs = null;
         String lastTs = null;
 
-        List<String> exceptionBlocks = new ArrayList<>();
+        List<ExceptionBlock> exceptionBlocks = new ArrayList<>();
         int totalExceptionBlocksSeen = 0;
         List<String> jvmSignals = new ArrayList<>();
         int totalJvmSignalsSeen = 0;
@@ -791,7 +880,7 @@ public final class JvmLogCompressor {
         boolean hasBusinessStack = dump.business || http.business;
         boolean hasCausedByChain = faults.hasStartupConcreteCause || http.cause;
         boolean hasJvmSignal = downstream || !dump.cycle.lines.isEmpty() || faults.oom || !faults.pauses.isEmpty()
-                || faults.unknownDurationGcCount > 0;
+                || faults.unknownDurationGcCount > 0 || faults.incompleteGcStartCount > 0;
         boolean hasLockContention = dump.contention;
 
         int i = 0;
@@ -840,8 +929,12 @@ public final class JvmLogCompressor {
                 totalExceptionBlocksSeen++;
                 if (exceptionBlocks.size() < 8) {
                     StringBuilder block = new StringBuilder();
+                    StringBuilder compactCause = new StringBuilder();
+                    List<AnchorGroup> blockAnchors = new ArrayList<>();
                     int blockStart = lineNo;
-                    block.append("L").append(lineNo).append(": ").append(faults.stackLine(lines, i));
+                    String headText = "L" + lineNo + ": " + faults.stackLine(lines, i, blockAnchors);
+                    block.append(headText);
+                    compactCause.append(headText);
                     int j = i + 1;
                     int nonBizKeptInCause = 0;
                     int foldedFramework = 0;
@@ -861,7 +954,9 @@ public final class JvmLogCompressor {
                             }
                             hasCausedByChain = true;
                             nonBizKeptInCause = 0;
-                            block.append("\nL").append(nextNo).append(": ").append(faults.stackLine(lines, j));
+                            String causeText = "L" + nextNo + ": " + faults.stackLine(lines, j, blockAnchors);
+                            block.append("\n").append(causeText);
+                            compactCause.append("\n").append(causeText);
                             j++;
                         } else if (sfM.find()) {
                             String clsMethod = sfM.group(1);
@@ -903,7 +998,9 @@ public final class JvmLogCompressor {
                                 .append(" framework frames L").append(foldedStart).append("-L").append(j).append("]");
                     }
                     block.append("\n  [block span: L").append(blockStart).append("-L").append(j).append("]");
-                    exceptionBlocks.add(block.toString());
+                    compactCause.append("\n  ... [omitted stack frames in L").append(blockStart)
+                            .append("-L").append(j).append(" due to summary budget]");
+                    exceptionBlocks.add(new ExceptionBlock(block.toString(), compactCause.toString(), blockAnchors));
 
                     for (int k = i; k < j; k++) {
                         if (JVM_SIGNAL.matcher(lines[k]).find()) {
@@ -967,6 +1064,9 @@ public final class JvmLogCompressor {
         if (faults.unknownDurationGcCount > 0) {
             header.append(", unknown_duration_gc_events=").append(faults.unknownDurationGcCount);
         }
+        if (faults.incompleteGcStartCount > 0) {
+            header.append(", incomplete_gc_start_events=").append(faults.incompleteGcStartCount);
+        }
         header.append('\n');
 
         if (insufficientEvidence) {
@@ -993,8 +1093,30 @@ public final class JvmLogCompressor {
         StringBuilder body = new StringBuilder();
         boolean anyBudgetOmission = false;
 
+        boolean hasAnyEvidence = !faults.anchorGroups.isEmpty() || !faults.pauses.isEmpty()
+                || faults.unknownDurationGcCount > 0 || faults.incompleteGcStartCount > 0
+                || !exceptionBlocks.isEmpty() || !dump.cycle.lines.isEmpty()
+                || !dump.blocked.lines.isEmpty() || downstream
+                || !threadStateCounts.isEmpty() || !jvmSignals.isEmpty();
+
         if (remainingBodyBytes > 0) {
+            // Only suppress a singleton anchor from Failure Evidence when its stack chain actually fits in budget.
+            String chainsHeader = "\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n";
+            int projectedChainBytes = utf8Length(chainsHeader);
+            for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
+                ExceptionBlock blk = exceptionBlocks.get(idx);
+                String fullEntry = "--- Chain #" + (idx + 1) + " ---\n" + blk.fullText() + "\n";
+                int fullEntryBytes = utf8Length(fullEntry);
+                if (!blk.singletonAnchors().isEmpty() && projectedChainBytes + fullEntryBytes + 160 <= remainingBodyBytes) {
+                    for (AnchorGroup g : blk.singletonAnchors()) {
+                        g.emittedInStack = true;
+                    }
+                    projectedChainBytes += fullEntryBytes;
+                }
+            }
+
             // Priority 1: OOM / Spring Boot Failure Evidence (deduplicated, counted, prioritized)
+            boolean hadPendingAnchors = faults.hasUnemittedAnchors();
             String failureSection = faults.renderFailureEvidenceSection(remainingBodyBytes);
             if (!failureSection.isEmpty()) {
                 body.append(failureSection);
@@ -1002,17 +1124,27 @@ public final class JvmLogCompressor {
                 if (failureSection.contains("due to summary budget")) {
                     anyBudgetOmission = true;
                 }
+            } else if (hadPendingAnchors) {
+                anyBudgetOmission = true;
             }
 
-            // Priority 2: GC Pause Spikes & Unknown-Duration GC events
-            if (remainingBodyBytes > 0) {
-                String gcSection = faults.renderGcSection(lines, remainingBodyBytes);
-                if (!gcSection.isEmpty()) {
-                    body.append(gcSection);
-                    remainingBodyBytes -= utf8Length(gcSection);
-                    if (gcSection.contains("due to summary budget")) {
+            // Priority 2: GC Pause Spikes, Unknown-Duration GC & Unclosed GC Start events
+            boolean hasGcEvidence = !faults.pauses.isEmpty() || faults.unknownDurationGcCount > 0
+                    || faults.incompleteGcStartCount > 0;
+            if (hasGcEvidence) {
+                if (remainingBodyBytes > 0) {
+                    String gcSection = faults.renderGcSection(lines, remainingBodyBytes);
+                    if (!gcSection.isEmpty()) {
+                        body.append(gcSection);
+                        remainingBodyBytes -= utf8Length(gcSection);
+                        if (gcSection.contains("due to summary budget")) {
+                            anyBudgetOmission = true;
+                        }
+                    } else {
                         anyBudgetOmission = true;
                     }
+                } else {
+                    anyBudgetOmission = true;
                 }
             }
 
@@ -1020,48 +1152,90 @@ public final class JvmLogCompressor {
             int sectionsLeft = (dump.cycle.lines.isEmpty() ? 0 : 1)
                     + (dump.blocked.lines.isEmpty() ? 0 : 1) + (downstream ? 1 : 0);
             if (!dump.cycle.lines.isEmpty()) {
-                String cycle = dump.cycle.render("Java-level Deadlock Evidence", lines, remainingBodyBytes / sectionsLeft--);
-                body.append(cycle);
-                remainingBodyBytes -= utf8Length(cycle);
+                String cycle = remainingBodyBytes > 0
+                        ? dump.cycle.render("Java-level Deadlock Evidence", lines, remainingBodyBytes / sectionsLeft--)
+                        : "";
+                if (!cycle.isEmpty()) {
+                    body.append(cycle);
+                    remainingBodyBytes -= utf8Length(cycle);
+                    if (cycle.contains("omitted")) {
+                        anyBudgetOmission = true;
+                    }
+                } else {
+                    anyBudgetOmission = true;
+                }
             }
             if (!dump.blocked.lines.isEmpty()) {
-                String blocked = dump.blocked.render("Blocked Threads and Locks", lines, remainingBodyBytes / sectionsLeft);
-                body.append(blocked);
-                remainingBodyBytes -= utf8Length(blocked);
+                String blocked = remainingBodyBytes > 0
+                        ? dump.blocked.render("Blocked Threads and Locks", lines, remainingBodyBytes / sectionsLeft)
+                        : "";
+                if (!blocked.isEmpty()) {
+                    body.append(blocked);
+                    remainingBodyBytes -= utf8Length(blocked);
+                    if (blocked.contains("omitted")) {
+                        anyBudgetOmission = true;
+                    }
+                } else {
+                    anyBudgetOmission = true;
+                }
             }
             // Budget retries now, but emit the original exception before downstream causes.
-            String chain = http.chain.render("Downstream HTTP / RPC Failures", lines, remainingBodyBytes);
+            String chain = (downstream && remainingBodyBytes > 0)
+                    ? http.chain.render("Downstream HTTP / RPC Failures", lines, remainingBodyBytes)
+                    : "";
+            if (downstream && (chain.isEmpty() || chain.contains("omitted"))) {
+                anyBudgetOmission = true;
+            }
             remainingBodyBytes -= utf8Length(chain);
 
-            // Priority 3: Exception & Caused-By Chains
-            if (!exceptionBlocks.isEmpty() && remainingBodyBytes > 0) {
-                String secHeader = "\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n";
-                if (utf8Length(secHeader) < remainingBodyBytes) {
-                    StringBuilder sec = new StringBuilder(secHeader);
-                    int used = utf8Length(secHeader);
+            // Priority 3: Exception & Caused-By Chains (fallback to compact cause-only lines before dropping whole chain)
+            if (!exceptionBlocks.isEmpty()) {
+                if (remainingBodyBytes > utf8Length(chainsHeader)) {
+                    StringBuilder sec = new StringBuilder(chainsHeader);
+                    int used = utf8Length(chainsHeader);
+                    int emittedChains = 0;
                     int omittedChains = Math.max(0, totalExceptionBlocksSeen - exceptionBlocks.size());
                     int reserve = 90;
                     for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
-                        String entry = "--- Chain #" + (idx + 1) + " ---\n" + exceptionBlocks.get(idx) + "\n";
+                        ExceptionBlock blk = exceptionBlocks.get(idx);
+                        String entry = "--- Chain #" + (idx + 1) + " ---\n" + blk.fullText() + "\n";
                         int entryBytes = utf8Length(entry);
                         boolean more = idx + 1 < exceptionBlocks.size() || omittedChains > 0;
-                        if (used + entryBytes + (more ? reserve : 0) > remainingBodyBytes) {
-                            omittedChains += (exceptionBlocks.size() - idx);
-                            anyBudgetOmission = true;
-                            break;
+                        if (used + entryBytes + (more ? reserve : 0) <= remainingBodyBytes) {
+                            sec.append(entry);
+                            used += entryBytes;
+                            emittedChains++;
+                            continue;
                         }
-                        sec.append(entry);
-                        used += entryBytes;
+                        // Full business stack doesn't fit: preserve root exception & Caused-By lines instead of atomic drop.
+                        String compactEntry = "--- Chain #" + (idx + 1) + " ---\n" + blk.compactCauseText() + "\n";
+                        int compactBytes = utf8Length(compactEntry);
+                        if (used + compactBytes + (more ? reserve : 0) <= remainingBodyBytes) {
+                            sec.append(compactEntry);
+                            used += compactBytes;
+                            emittedChains++;
+                            anyBudgetOmission = true;
+                            continue;
+                        }
+                        omittedChains += (exceptionBlocks.size() - idx);
+                        anyBudgetOmission = true;
+                        break;
                     }
+                    boolean noticeAppended = false;
                     if (omittedChains > 0) {
                         String notice = "... [omitted " + omittedChains + " exception chain(s) due to summary budget]\n";
                         if (used + utf8Length(notice) <= remainingBodyBytes) {
                             sec.append(notice);
                             used += utf8Length(notice);
+                            noticeAppended = true;
                         }
                     }
-                    body.append(sec);
-                    remainingBodyBytes -= used;
+                    if (emittedChains > 0 || noticeAppended) {
+                        body.append(sec);
+                        remainingBodyBytes -= used;
+                    } else {
+                        anyBudgetOmission = true;
+                    }
                 } else {
                     anyBudgetOmission = true;
                 }
@@ -1107,11 +1281,12 @@ public final class JvmLogCompressor {
             }
 
             // Priority 5: Key JVM / Timeout Signals
-            if (!jvmSignals.isEmpty() && remainingBodyBytes > 0) {
+            if (!jvmSignals.isEmpty()) {
                 String secHeader = "\n## Key JVM / Timeout Signals (Exact Original Line Numbers)\n";
                 if (utf8Length(secHeader) < remainingBodyBytes) {
                     StringBuilder sec = new StringBuilder(secHeader);
                     int used = utf8Length(secHeader);
+                    int emittedSigs = 0;
                     int omittedSigs = Math.max(0, totalJvmSignalsSeen - jvmSignals.size());
                     int reserve = 85;
                     for (int idx = 0; idx < jvmSignals.size(); idx++) {
@@ -1125,16 +1300,23 @@ public final class JvmLogCompressor {
                         }
                         sec.append(entry);
                         used += entryBytes;
+                        emittedSigs++;
                     }
+                    boolean noticeAppended = false;
                     if (omittedSigs > 0) {
                         String notice = "... [omitted " + omittedSigs + " JVM signal(s) due to summary budget]\n";
                         if (used + utf8Length(notice) <= remainingBodyBytes) {
                             sec.append(notice);
                             used += utf8Length(notice);
+                            noticeAppended = true;
                         }
                     }
-                    body.append(sec);
-                    remainingBodyBytes -= used;
+                    if (emittedSigs > 0 || noticeAppended) {
+                        body.append(sec);
+                        remainingBodyBytes -= used;
+                    } else {
+                        anyBudgetOmission = true;
+                    }
                 } else {
                     anyBudgetOmission = true;
                 }
@@ -1145,6 +1327,7 @@ public final class JvmLogCompressor {
                     && !downstream && dump.blocked.lines.isEmpty() && dump.cycle.lines.isEmpty()
                     && !faults.hasUnemittedAnchors() && faults.anchors.isEmpty()
                     && faults.pauses.isEmpty() && faults.unknownDurationGcCount == 0
+                    && faults.incompleteGcStartCount == 0
                     && remainingBodyBytes > 0) {
                 StringBuilder sec = new StringBuilder("\n## Head & Tail Excerpt (No JVM fault patterns detected)\n");
                 int headEnd = Math.min(totalLines, 12);
@@ -1173,17 +1356,35 @@ public final class JvmLogCompressor {
             }
         }
 
+        if (remainingBodyBytes <= 0 && hasAnyEvidence) {
+            anyBudgetOmission = true;
+        }
+        if (anyBudgetOmission && !body.toString().contains("omitted") && !body.toString().contains("truncated")) {
+            String genericOmission = "\n... [additional evidence omitted due to summary budget]\n";
+            if (utf8Length(genericOmission) <= remainingBodyBytes) {
+                body.append(genericOmission);
+                remainingBodyBytes -= utf8Length(genericOmission);
+            }
+        }
+
         String finalSummary = headerStr + body + footerStr;
-        if (utf8Length(finalSummary) > effectiveMaxBytes) {
-            // Hard fallback for extremely tight budgets while never claiming a readable handle when uncached.
-            String compact = "[MCP-SHIELD JVM EVIDENCE SUMMARY]\n"
+        boolean missingOmissionMarker = anyBudgetOmission
+                && !finalSummary.contains("omitted")
+                && !finalSummary.contains("truncated");
+        if (utf8Length(finalSummary) > effectiveMaxBytes || missingOmissionMarker) {
+            // Compact fallback for extremely tight budgets (including 512B) that ALWAYS preserves
+            // omission notice, top root-cause line when space allows, and strict cached/uncached handle contract.
+            String compactHead = "[MCP-SHIELD JVM EVIDENCE SUMMARY]\n"
                     + "handle_id: " + (cached ? handleId : "NONE (OVER_CAPACITY)") + "\n"
                     + "source_stats: total_lines=" + totalLines + ", redacted_bytes=" + rawBytes
                     + ", redactions_applied=" + redactionsApplied + ", max_summary_bytes=" + effectiveMaxBytes + "\n"
-                    + (insufficientEvidence ? "INSUFFICIENT_EVIDENCE_WARNING: Evidence incomplete; verify raw lines.\n" : "")
-                    + "... [summary omitted due to max_summary_bytes budget]\n"
+                    + (insufficientEvidence ? "INSUFFICIENT_EVIDENCE_WARNING: Evidence incomplete; verify raw lines.\n" : "");
+            String compactTail = "... [additional evidence omitted due to max_summary_bytes budget]\n"
                     + (cached ? "Use `" + readChunkToolName + "` or `" + searchToolName + "`.\n"
                               : "NOT cached; on-demand reading unavailable.\n");
+            int availForTopAnchor = effectiveMaxBytes - utf8Length(compactHead) - utf8Length(compactTail);
+            String topAnchor = availForTopAnchor > 32 ? faults.topPriorityAnchorLine(availForTopAnchor) : "";
+            String compact = compactHead + topAnchor + compactTail;
             finalSummary = trimUtf8Hard(compact, effectiveMaxBytes);
         }
 

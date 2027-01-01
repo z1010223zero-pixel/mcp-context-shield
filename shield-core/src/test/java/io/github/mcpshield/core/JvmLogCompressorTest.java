@@ -426,4 +426,125 @@ class JvmLogCompressorTest {
         assertTrue(result.summaryText().contains("duration=unknown, count=2"));
         assertFalse(result.summaryText().contains("## GC Pause Spikes"));
     }
+
+    // --- Audit #022 residual fixes (CS-011, CS-012, CS-013) ---
+
+    @Test
+    void cs011Minimum512ByteBudgetCachedAndUncachedAlwaysPreserveOmissionAndHandleContract() {
+        String input = "java.lang.OutOfMemoryError: Java heap space\n".repeat(200);
+
+        JvmLogCompressor minBudget = new JvmLogCompressor(List.of("com.erp."), 512);
+        var cachedOut = minBudget.compress(input, "h_512", 0, "shield_read_chunk", "shield_search_output");
+        int cachedBytes = cachedOut.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(cachedBytes <= 512, "512B cached summary must stay <= 512 bytes, got " + cachedBytes);
+        assertTrue(cachedOut.summaryText().contains("handle_id: h_512"));
+        assertTrue(cachedOut.summaryText().contains("omitted"), "512B cached summary must explicitly indicate omission:\n" + cachedOut.summaryText());
+        assertTrue(cachedOut.summaryText().contains("shield_read_chunk"));
+        assertFalse(cachedOut.summaryText().endsWith("## OOM Failure Evidence\n"), "Must never emit bare section header");
+
+        var uncachedOut = minBudget.compress(input, null, 0, "shield_read_chunk", "shield_search_output");
+        int uncachedBytes = uncachedOut.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(uncachedBytes <= 512, "512B uncached summary must stay <= 512 bytes, got " + uncachedBytes);
+        assertTrue(uncachedOut.summaryText().contains("handle_id: NONE (OVER_CAPACITY)"));
+        assertTrue(uncachedOut.summaryText().contains("omitted"), "512B uncached summary must explicitly indicate omission:\n" + uncachedOut.summaryText());
+        assertFalse(uncachedOut.summaryText().contains("shield_read_chunk"));
+        assertFalse(uncachedOut.summaryText().contains("shield_search_output"));
+    }
+
+    @Test
+    void cs011LongBusinessStackChainUnderTightBudgetPreservesRootCauseInsteadOfAtomicDrop() {
+        StringBuilder oomChain = new StringBuilder();
+        oomChain.append("org.springframework.beans.factory.BeanCreationException: Error creating bean 'ledgerService'\n");
+        for (int i = 1; i <= 35; i++) {
+            oomChain.append("    at com.erp.ledger.LedgerPipeline.executeStage").append(i)
+                    .append("(LedgerPipeline.java:").append(100 + i).append(")\n");
+        }
+        oomChain.append("Caused by: java.lang.OutOfMemoryError: Metaspace\n");
+        oomChain.append("    at com.erp.ledger.ClassLoaderBridge.define(ClassLoaderBridge.java:42)\n");
+
+        JvmLogCompressor tight = new JvmLogCompressor(List.of("com.erp."), 1200);
+        var oomOut = tight.compress(oomChain.toString(), "h_chain", 0, "shield_read_chunk", "shield_search_output");
+        int oomBytes = oomOut.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(oomBytes <= 1200, "Tight summary must stay <= 1200 bytes, got " + oomBytes);
+        assertTrue(oomOut.summaryText().contains("L37: Caused by: java.lang.OutOfMemoryError: Metaspace"),
+                "Root-cause OOM anchor must NOT be dropped when full business stack exceeds budget:\n" + oomOut.summaryText());
+        assertTrue(oomOut.summaryText().contains("omitted"));
+
+        StringBuilder genericChain = new StringBuilder();
+        genericChain.append("java.lang.RuntimeException: batch export failed\n");
+        for (int i = 1; i <= 35; i++) {
+            genericChain.append("    at com.erp.export.ExportWorker.writeChunk").append(i)
+                    .append("(ExportWorker.java:").append(200 + i).append(")\n");
+        }
+        genericChain.append("Caused by: java.io.IOException: No space left on device\n");
+        genericChain.append("    at com.erp.export.DiskSink.flush(DiskSink.java:88)\n");
+
+        var genericOut = tight.compress(genericChain.toString(), "h_gen", 0, "shield_read_chunk", "shield_search_output");
+        int genericBytes = genericOut.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(genericBytes <= 1200, "Generic tight summary must stay <= 1200 bytes, got " + genericBytes);
+        assertTrue(genericOut.summaryText().contains("L37: Caused by: java.io.IOException: No space left on device"),
+                "Generic long stack chain must fall back to cause-only lines instead of atomic drop:\n" + genericOut.summaryText());
+        assertTrue(genericOut.summaryText().contains("omitted"));
+    }
+
+    @Test
+    void cs012ConsecutiveTimestampedBeanFailuresNeverBorrowOrHideUnresolvedEvent() {
+        String forward = """
+                2026-06-01 10:00:00.100 ERROR [main] BeanCreationException: Error creating bean 'firstService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                2026-06-01 10:00:05.200 ERROR [main] BeanCreationException: Error creating bean 'secondService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                Caused by: java.sql.SQLTimeoutException: connection pool timeout
+                """;
+        assertTrue(summarize(forward).insufficientEvidence(),
+                "First unresolved timestamped BeanCreationException must NOT borrow second event's Caused by");
+
+        String reverse = """
+                2026-06-01 10:00:00.100 ERROR [main] BeanCreationException: Error creating bean 'firstService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                Caused by: java.sql.SQLTimeoutException: connection pool timeout
+                2026-06-01 10:00:05.200 ERROR [main] BeanCreationException: Error creating bean 'secondService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                """;
+        assertTrue(summarize(reverse).insufficientEvidence(),
+                "Second unresolved timestamped BeanCreationException must still flag insufficientEvidence");
+
+        String singleChain = """
+                2026-06-01 10:00:00.100 ERROR [main] BeanCreationException: Error creating bean 'orderService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                Caused by: org.springframework.beans.factory.UnsatisfiedDependencyException: wrapper
+                Caused by: java.sql.SQLTimeoutException: connection pool timeout
+                """;
+        assertFalse(summarize(singleChain).insufficientEvidence(),
+                "True single continuous startup chain with concrete Caused by must remain resolved");
+    }
+
+    @Test
+    void cs013UnifiedGcStartEndPairingDistinguishesPairedUnclosedAndUnknownCompleted() {
+        String pairedOnly = """
+                [2026-06-01T10:00:01.000+0000][info][gc,start] GC(10) Pause Young (Normal) (G1 Evacuation Pause)
+                [2026-06-01T10:00:01.520+0000][info][gc] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 512M->128M(1024M) 520.5ms
+                """;
+        var pairedRes = summarize(pairedOnly);
+        assertFalse(pairedRes.summaryText().contains("unknown_duration_gc_events"),
+                "Normal paired [gc,start] must NOT be counted as unknown duration:\n" + pairedRes.summaryText());
+        assertFalse(pairedRes.summaryText().contains("incomplete_gc_start_events"),
+                "Paired [gc,start] with matching end must NOT be counted as incomplete:\n" + pairedRes.summaryText());
+        assertTrue(pairedRes.summaryText().contains("longest 1 of 1"));
+        assertTrue(pairedRes.summaryText().contains("L2: [2026-06-01T10:00:01.520+0000][info][gc] GC(10) Pause Young"));
+
+        String mixed = """
+                [2026-06-01T10:00:01.000+0000][info][gc,start] GC(10) Pause Young (Normal) (G1 Evacuation Pause)
+                [2026-06-01T10:00:01.610+0000][info][gc] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 512M->128M(1024M) 610ms
+                [2026-06-01T10:00:02.000+0000][info][gc,start] GC(11) Pause Full (G1 Compaction Pause)
+                [2026-06-01T10:00:03.000+0000][info][gc] GC(12) Pause Young subphase 120ms total 650ms
+                """;
+        var mixedRes = summarize(mixed);
+        assertTrue(mixedRes.summaryText().contains("longest 1 of 1"), mixedRes.summaryText());
+        assertTrue(mixedRes.summaryText().contains("unknown_duration_gc_events=1"), mixedRes.summaryText());
+        assertTrue(mixedRes.summaryText().contains("incomplete_gc_start_events=1"), mixedRes.summaryText());
+        assertTrue(mixedRes.summaryText().contains("Unclosed GC Start Events (missing_end, count=1)"), mixedRes.summaryText());
+        assertTrue(mixedRes.summaryText().contains("L3: [2026-06-01T10:00:02.000+0000][info][gc,start] GC(11)"));
+        assertTrue(mixedRes.summaryText().contains("L4: [2026-06-01T10:00:03.000+0000][info][gc] GC(12)"));
+    }
 }
