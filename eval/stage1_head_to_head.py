@@ -35,6 +35,91 @@ from typing import Any
 
 ANCHOR_RE = re.compile(r"L(\d+)")
 HANDLE_RE = re.compile(r"handle_id:\s*(ev_[a-zA-Z0-9_-]+)")
+REDACTED_TOKEN_RE = re.compile(r"\[REDACTED:[A-Z0-9_:]+\]")
+SOURCE_REDACTED_BYTES_RE = re.compile(r"redacted_bytes=(\d+)")
+
+
+def extract_raw_log(case: dict[str, Any]) -> str:
+    raw_log = case.get("raw_log")
+    if not isinstance(raw_log, str) or not raw_log:
+        raise ValueError(f"Missing or empty raw_log in case {case.get('case_id')}")
+    return raw_log
+
+
+def verify_chunk_line_matches_source(chunk: str, line_no: int, raw_lines: list[str]) -> bool:
+    if line_no < 1 or line_no > len(raw_lines):
+        return False
+    m = re.search(rf"^L{line_no}: (.*)$", chunk, re.MULTILINE)
+    if not m:
+        return False
+    chunk_line = m.group(1)
+    source_line = raw_lines[line_no - 1]
+    if chunk_line == source_line:
+        return True
+    if not REDACTED_TOKEN_RE.search(chunk_line):
+        return False
+    parts = REDACTED_TOKEN_RE.split(chunk_line)
+    # Whole-line redaction marker (e.g. [REDACTED:PRIVATE_KEY:LINE_1])
+    if all(p == "" for p in parts):
+        return bool(source_line)
+    pos = 0
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx == 0:
+            if not source_line.startswith(part):
+                return False
+            pos = len(part)
+        elif idx == len(parts) - 1:
+            if not source_line.endswith(part) or source_line.rfind(part) < pos:
+                return False
+            pos = len(source_line)
+        else:
+            found = source_line.find(part, pos)
+            if found < 0:
+                return False
+            pos = found + len(part)
+    return True
+
+
+def case_requires_chunk(raw_log: str, summary: str, threshold_bytes: int) -> bool:
+    raw_bytes = len(raw_log.encode("utf-8"))
+    m = SOURCE_REDACTED_BYTES_RE.search(summary)
+    if m:
+        return int(m.group(1)) > threshold_bytes
+    return raw_bytes > threshold_bytes
+
+
+def run_self_test() -> None:
+    # 1. Missing raw_log must raise
+    try:
+        extract_raw_log({"case_id": "bad_case"})
+        raise AssertionError("Expected ValueError on missing raw_log")
+    except ValueError:
+        pass
+
+    # 2. Exact & redacted source-line verification (positive + negative controls)
+    src = [
+        "2026-06-01 INFO start",
+        "2026-06-01 url=jdbc:mysql://admin:DUMMY_SECRET@db.internal:3306/erp",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC",
+    ]
+    assert verify_chunk_line_matches_source("L1: 2026-06-01 INFO start\nL2: ...", 1, src)
+    assert verify_chunk_line_matches_source(
+        "L2: 2026-06-01 url=jdbc:mysql://[REDACTED:URI_CREDENTIAL]@db.internal:3306/erp", 2, src
+    )
+    assert verify_chunk_line_matches_source("L3: [REDACTED:PRIVATE_KEY:LINE_1]", 3, src)
+    assert not verify_chunk_line_matches_source("L1: WRONG LINE CONTENT", 1, src)
+    assert not verify_chunk_line_matches_source("L2: 2026-06-01 INFO start", 2, src)
+    assert not verify_chunk_line_matches_source(
+        "L2: 2026-06-01 url=jdbc:mysql://[REDACTED:URI_CREDENTIAL]@evil.host:3306/erp", 2, src
+    )
+    assert not verify_chunk_line_matches_source("L99: out of range", 99, src)
+
+    # 3. Per-case threshold gate (positive + negative controls)
+    assert case_requires_chunk("x" * 5000, "source_stats: total_lines=1, redacted_bytes=5000", 4096)
+    assert not case_requires_chunk("x" * 100, "source_stats: total_lines=1, redacted_bytes=100", 4096)
+    print("HEAD_TO_HEAD_SELF_TEST_OK: verified raw_log extraction, redacted source-line matching, and per-case chunk gates")
 
 EXPECTED_CASE_IDS = (
     "case1_midlog_caused_by",
@@ -349,6 +434,8 @@ def run_shield_arm(
                 raise RuntimeError(f"Expected virtual tools missing from tools/list: {tools}")
             for case in cases:
                 cid = case["case_id"]
+                raw_log = extract_raw_log(case)
+                raw_lines = raw_log.split("\n")
                 summary, summary_ms, summary_is_error = client.call_tool("fetch_jvm_log", {"case_id": cid})
                 combined_parts = [summary]
                 total_ms = summary_ms
@@ -357,8 +444,8 @@ def run_shield_arm(
                 chunk_verified = 0
                 handle_match = HANDLE_RE.search(summary)
                 handle_id = handle_match.group(1) if handle_match else ""
-                raw_bytes = len(case.get("raw_text", "").encode("utf-8"))
-                if raw_bytes > threshold_bytes and not handle_id:
+                requires_chunk = case_requires_chunk(raw_log, summary, threshold_bytes)
+                if requires_chunk and not handle_id:
                     tool_errors += 1
                 if handle_id:
                     anchors = sorted({int(m) for m in ANCHOR_RE.findall(summary)})
@@ -372,17 +459,24 @@ def run_shield_arm(
                         chunk_calls += 1
                         if chunk_is_error:
                             tool_errors += 1
-                        elif f"L{line_no}:" in chunk:
+                        elif verify_chunk_line_matches_source(chunk, line_no, raw_lines):
                             chunk_verified += 1
                         else:
                             tool_errors += 1
                         combined_parts.append(chunk)
                         total_ms += chunk_ms
+                if requires_chunk and (chunk_calls == 0 or chunk_verified != chunk_calls):
+                    tool_errors += 1
+                chunk_passed = (not requires_chunk) or (
+                    bool(handle_id) and chunk_calls > 0 and chunk_verified == chunk_calls and tool_errors == 0
+                )
                 combined = "\n\n".join(combined_parts)
                 results[cid] = {
                     "text": combined,
                     "summary": summary,
                     "handle_id": handle_id,
+                    "requires_chunk": requires_chunk,
+                    "chunk_passed": chunk_passed,
                     "est_tokens": est_tokens(combined),
                     "recall": check_recall(combined, case),
                     "leaks": count_secret_leaks(combined, case.get("synthetic_secrets", [])),
@@ -398,15 +492,22 @@ def run_shield_arm(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1 real-binary head-to-head & offline smoke harness")
-    parser.add_argument("--fixtures-json", required=True, help="JSON exported by FaultFixturesExportMain")
-    parser.add_argument("--shield-jar", required=True, help="Path to packaged shield-stdio shaded JAR")
+    parser.add_argument("--fixtures-json", default="", help="JSON exported by FaultFixturesExportMain")
+    parser.add_argument("--shield-jar", default="", help="Path to packaged shield-stdio shaded JAR")
     parser.add_argument("--trunc-proxy-bin", default="", help="Optional path to pinned mcp-trunc-proxy@0.2.2 binary")
     parser.add_argument("--smoke", action="store_true", help="Run offline shield-only handshake/call/exit smoke test")
+    parser.add_argument("--self-test", action="store_true", help="Run offline positive/negative self-tests for harness gates")
     parser.add_argument("--threshold-bytes", type=int, default=4096)
     parser.add_argument("--rpc-timeout-sec", type=float, default=15.0)
-    parser.add_argument("--output", required=True, help="Path to write replayable JSON results")
+    parser.add_argument("--output", default="", help="Path to write replayable JSON results")
     args = parser.parse_args()
 
+    if args.self_test:
+        run_self_test()
+        return
+
+    if not args.fixtures_json or not args.shield_jar or not args.output:
+        raise SystemExit("Provide --fixtures-json, --shield-jar, and --output (or pass --self-test).")
     if not args.smoke and not args.trunc_proxy_bin:
         raise SystemExit("Provide --trunc-proxy-bin for head-to-head mode or pass --smoke for offline verification.")
 
@@ -472,6 +573,8 @@ def main() -> None:
         "shield_recall_passed": sum(1 for r in rows if r["shield"]["recall"]),
         "shield_leaks": sum(r["shield"]["leaks"] for r in rows),
         "shield_tool_errors": sum(r["shield"]["tool_errors"] for r in rows),
+        "shield_cases_requiring_chunk": sum(1 for r in rows if r["shield"]["requires_chunk"]),
+        "shield_cases_chunk_passed": sum(1 for r in rows if r["shield"]["requires_chunk"] and r["shield"]["chunk_passed"]),
         "shield_chunk_calls": sum(r["shield"]["chunk_calls"] for r in rows),
         "shield_chunk_verified": sum(r["shield"]["chunk_verified"] for r in rows),
         "shield_latency_avg_ms": round(sum(shield_latencies) / len(shield_latencies), 2),
@@ -497,6 +600,10 @@ def main() -> None:
         raise RuntimeError(f"Shield recall failed: {totals['shield_recall_passed']}/{len(EXPECTED_CASE_IDS)}")
     if totals["shield_tool_errors"] != 0:
         raise RuntimeError(f"Shield tool/chunk errors detected: {totals['shield_tool_errors']}")
+    if totals["shield_cases_chunk_passed"] != totals["shield_cases_requiring_chunk"]:
+        raise RuntimeError(
+            f"Per-case chunk gate failed: {totals['shield_cases_chunk_passed']}/{totals['shield_cases_requiring_chunk']}"
+        )
     if totals["shield_chunk_calls"] == 0 or totals["shield_chunk_verified"] != totals["shield_chunk_calls"]:
         raise RuntimeError(
             f"Shield chunk verification failed: {totals['shield_chunk_verified']}/{totals['shield_chunk_calls']}"
