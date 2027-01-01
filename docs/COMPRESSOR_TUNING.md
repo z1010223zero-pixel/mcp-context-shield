@@ -14,8 +14,8 @@ machine-readable output. Keep `strictMode` enabled for redaction on passthrough.
 
 ## Read the fixed extraction rules
 
-- **GC pauses** qualify only when the first duration after a recognized GC
-  event exceeds 500 ms. Uptime prefixes and exactly 500 ms do not qualify.
+- **GC pauses** qualify only when the determinable total event duration
+  exceeds 500 ms. Uptime prefixes, nested phases and exactly 500 ms do not qualify.
   The spike section keeps the longest eight, favors earlier lines on ties,
   and prints them in source order. Its heading includes the total spike count.
 - **OOM** preserves each `java.lang.OutOfMemoryError:` line with a nonblank
@@ -35,8 +35,9 @@ machine-readable output. Keep `strictMode` enabled for redaction on passthrough.
   URL queries and authorization values before extraction and storage.
   A standalone gateway status or timeout is inconclusive.
 
-Each new section keeps at most 24 lines (first and last 12), with up to
-512 characters of each redacted line. Use the original anchors for details.
+Deadlock, blocked-thread and downstream sections each select at most 24 lines
+(first and last 12), with up to 512 UTF-8 bytes of each redacted line.
+See the [extractor contracts](EXTRACTOR_CONTRACTS.md) for budget and warning rules.
 
 ## Verify the diagnosis
 
