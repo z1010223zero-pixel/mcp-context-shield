@@ -208,13 +208,15 @@ class StdioJsonRpcClient:
         tl = self.request("tools/list", {})
         return [t.get("name", "") for t in tl.get("result", {}).get("tools", [])]
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, float]:
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, float, bool]:
         t0 = time.perf_counter()
         resp = self.request("tools/call", {"name": name, "arguments": arguments})
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        content = resp.get("result", {}).get("content", [])
+        result = resp.get("result", {})
+        is_error = bool(result.get("isError", False))
+        content = result.get("content", [])
         text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
-        return text, elapsed_ms
+        return text, elapsed_ms, is_error
 
     def close(self) -> tuple[int, bool]:
         if self.proc.stdin and not self.proc.stdin.closed:
@@ -284,7 +286,7 @@ def run_trunc_arm(
         client.initialize()
         for case in cases:
             cid = case["case_id"]
-            text, latency_ms = client.call_tool("fetch_jvm_log", {"case_id": cid})
+            text, latency_ms, _ = client.call_tool("fetch_jvm_log", {"case_id": cid})
             results[cid] = {
                 "text": text,
                 "est_tokens": est_tokens(text),
@@ -347,29 +349,47 @@ def run_shield_arm(
                 raise RuntimeError(f"Expected virtual tools missing from tools/list: {tools}")
             for case in cases:
                 cid = case["case_id"]
-                summary, summary_ms = client.call_tool("fetch_jvm_log", {"case_id": cid})
+                summary, summary_ms, summary_is_error = client.call_tool("fetch_jvm_log", {"case_id": cid})
                 combined_parts = [summary]
                 total_ms = summary_ms
+                tool_errors = 1 if summary_is_error else 0
+                chunk_calls = 0
+                chunk_verified = 0
                 handle_match = HANDLE_RE.search(summary)
-                if handle_match:
-                    handle_id = handle_match.group(1)
+                handle_id = handle_match.group(1) if handle_match else ""
+                raw_bytes = len(case.get("raw_text", "").encode("utf-8"))
+                if raw_bytes > threshold_bytes and not handle_id:
+                    tool_errors += 1
+                if handle_id:
                     anchors = sorted({int(m) for m in ANCHOR_RE.findall(summary)})
-                    for line_no in anchors[:3]:
+                    target_lines = anchors[:3] if anchors else [1]
+                    for line_no in target_lines:
                         start = max(1, line_no - 3)
-                        chunk, chunk_ms = client.call_tool(
+                        chunk, chunk_ms, chunk_is_error = client.call_tool(
                             "shield_read_chunk",
                             {"handle_id": handle_id, "start_line": start, "limit": 10},
                         )
+                        chunk_calls += 1
+                        if chunk_is_error:
+                            tool_errors += 1
+                        elif f"L{line_no}:" in chunk:
+                            chunk_verified += 1
+                        else:
+                            tool_errors += 1
                         combined_parts.append(chunk)
                         total_ms += chunk_ms
                 combined = "\n\n".join(combined_parts)
                 results[cid] = {
                     "text": combined,
                     "summary": summary,
+                    "handle_id": handle_id,
                     "est_tokens": est_tokens(combined),
                     "recall": check_recall(combined, case),
                     "leaks": count_secret_leaks(combined, case.get("synthetic_secrets", [])),
                     "latency_ms": round(total_ms, 2),
+                    "tool_errors": tool_errors,
+                    "chunk_calls": chunk_calls,
+                    "chunk_verified": chunk_verified,
                 }
         finally:
             exit_code, group_clean = client.close()
@@ -451,6 +471,9 @@ def main() -> None:
         "shield_est_tokens": sum(r["shield"]["est_tokens"] for r in rows),
         "shield_recall_passed": sum(1 for r in rows if r["shield"]["recall"]),
         "shield_leaks": sum(r["shield"]["leaks"] for r in rows),
+        "shield_tool_errors": sum(r["shield"]["tool_errors"] for r in rows),
+        "shield_chunk_calls": sum(r["shield"]["chunk_calls"] for r in rows),
+        "shield_chunk_verified": sum(r["shield"]["chunk_verified"] for r in rows),
         "shield_latency_avg_ms": round(sum(shield_latencies) / len(shield_latencies), 2),
         "shield_latency_p50_ms": percentile(shield_latencies, 50),
         "shield_latency_p95_ms": percentile(shield_latencies, 95),
@@ -472,6 +495,12 @@ def main() -> None:
         raise RuntimeError(f"Secret leak detected in shield output: {totals['shield_leaks']}")
     if totals["shield_recall_passed"] != len(EXPECTED_CASE_IDS):
         raise RuntimeError(f"Shield recall failed: {totals['shield_recall_passed']}/{len(EXPECTED_CASE_IDS)}")
+    if totals["shield_tool_errors"] != 0:
+        raise RuntimeError(f"Shield tool/chunk errors detected: {totals['shield_tool_errors']}")
+    if totals["shield_chunk_calls"] == 0 or totals["shield_chunk_verified"] != totals["shield_chunk_calls"]:
+        raise RuntimeError(
+            f"Shield chunk verification failed: {totals['shield_chunk_verified']}/{totals['shield_chunk_calls']}"
+        )
 
     payload = {
         "mode": "smoke" if args.smoke else "head_to_head",

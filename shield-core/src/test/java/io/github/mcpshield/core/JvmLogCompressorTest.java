@@ -607,4 +607,64 @@ class JvmLogCompressorTest {
         assertTrue(posRes.summaryText().contains("L1: 2026-06-01 10:00:00.100 ERROR [http-nio-8080-exec-1] HTTP 503"));
         assertTrue(posRes.summaryText().contains("L3: Caused by: java.net.SocketTimeoutException: read timed out"));
     }
+
+    @Test
+    void cs011LeadingOversizedGenericChainNeverStarvesReservedOomAnchorInEitherOrder() {
+        StringBuilder hugeGeneric = new StringBuilder();
+        hugeGeneric.append("java.lang.RuntimeException: outer-generic-failure-context-0000\n");
+        hugeGeneric.append("    at com.erp.generic.WorkerA.handle(WorkerA.java:10)\n");
+        for (int i = 1; i <= 18; i++) {
+            hugeGeneric.append("Caused by: java.lang.IllegalStateException: nested-generic-cause-")
+                    .append(String.format("%02d", i))
+                    .append("-padding-payload-to-exceed-compact-budget-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
+            hugeGeneric.append("    at com.erp.generic.Layer").append(i).append(".exec(Layer").append(i).append(".java:").append(20 + i).append(")\n");
+        }
+
+        String shortOom = """
+                java.lang.OutOfMemoryError: Java heap space
+                    at com.erp.billing.InvoiceBatch.run(InvoiceBatch.java:77)
+                """;
+
+        JvmLogCompressor bounded = new JvmLogCompressor(List.of("com.erp."), 1024);
+
+        // Order A: oversized generic nested chain FIRST, blank line, then short standalone OOM + business frame
+        String orderA = hugeGeneric + "\n" + shortOom;
+        int oomLineA = (int) (hugeGeneric.toString().chars().filter(c -> c == '\n').count() + 2);
+        var outA = bounded.compress(orderA, "ev_abcdefghijklmnopqrst", 0, "shield_read_chunk", "shield_search_output");
+        assertTrue(outA.summaryText().getBytes(StandardCharsets.UTF_8).length <= 1024,
+                "Order A summary must stay <= 1024B:\n" + outA.summaryText());
+        assertTrue(outA.summaryText().contains("L" + oomLineA + ": java.lang.OutOfMemoryError: Java heap space"),
+                "Order A must preserve exact reserved OOM anchor even after leading oversized generic chain:\n" + outA.summaryText());
+        assertTrue(outA.summaryText().contains("com.erp.billing.InvoiceBatch.run(InvoiceBatch.java:77)"),
+                "Order A must preserve OOM business frame:\n" + outA.summaryText());
+        assertTrue(outA.summaryText().contains("due to summary budget]") || outA.summaryText().contains("due to max_summary_bytes budget]"),
+                "Order A must emit explicit budget omission notice:\n" + outA.summaryText());
+
+        // Order B: short standalone OOM + business frame FIRST, blank line, then oversized generic nested chain
+        String orderB = shortOom + "\n" + hugeGeneric;
+        var outB = bounded.compress(orderB, "ev_abcdefghijklmnopqrst", 0, "shield_read_chunk", "shield_search_output");
+        assertTrue(outB.summaryText().getBytes(StandardCharsets.UTF_8).length <= 1024,
+                "Order B summary must stay <= 1024B:\n" + outB.summaryText());
+        assertTrue(outB.summaryText().contains("L1: java.lang.OutOfMemoryError: Java heap space"),
+                "Order B must preserve exact reserved OOM anchor:\n" + outB.summaryText());
+        assertTrue(outB.summaryText().contains("com.erp.billing.InvoiceBatch.run(InvoiceBatch.java:77)"),
+                "Order B must preserve OOM business frame:\n" + outB.summaryText());
+        assertTrue(outB.summaryText().contains("due to summary budget]") || outB.summaryText().contains("due to max_summary_bytes budget]"),
+                "Order B must emit explicit budget omission notice:\n" + outB.summaryText());
+
+        // Mixed candidates: GC spikes + leading oversized generic chain + trailing short OOM
+        StringBuilder gcMixed = new StringBuilder();
+        for (int i = 1; i <= 40; i++) {
+            gcMixed.append("[2026-06-01T10:00:").append(String.format("%02d", i % 60))
+                    .append(".000+0000][info][gc] GC(").append(i)
+                    .append(") Pause Full (G1 Compaction Pause) 900M->800M(1024M) ").append(600 + i).append("ms\n");
+        }
+        String mixed = gcMixed + "\n" + hugeGeneric + "\n" + shortOom;
+        int oomLineMixed = (int) ((gcMixed + "\n" + hugeGeneric + "\n").chars().filter(c -> c == '\n').count() + 1);
+        var outMixed = bounded.compress(mixed, "ev_abcdefghijklmnopqrst", 0, "shield_read_chunk", "shield_search_output");
+        assertTrue(outMixed.summaryText().getBytes(StandardCharsets.UTF_8).length <= 1024,
+                "Mixed summary must stay <= 1024B:\n" + outMixed.summaryText());
+        assertTrue(outMixed.summaryText().contains("L" + oomLineMixed + ": java.lang.OutOfMemoryError: Java heap space"),
+                "Mixed GC+generic+OOM must preserve exact reserved OOM anchor:\n" + outMixed.summaryText());
+    }
 }

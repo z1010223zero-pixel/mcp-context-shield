@@ -1139,11 +1139,12 @@ public final class JvmLogCompressor {
 
         if (remainingBodyBytes > 0) {
             // CS-011: Only suppress a singleton anchor from Failure Evidence if we ACTUALLY reserve its
-            // exact chain bytes up front so GC/Deadlock/Downstream sections can NEVER starve it out.
+            // exact chain bytes up front AND prioritize those reserved chains in Priority 3 so neither
+            // GC/Deadlock/Downstream sections nor earlier oversized generic chains can starve them out.
             String chainsHeader = "\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n";
             int reservedChainBytes = 0;
             int chainReserveForNotice = 90;
-            int projectedChainBytes = utf8Length(chainsHeader);
+            Set<Integer> reservedChainIndices = new LinkedHashSet<>();
             for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
                 ExceptionBlock blk = exceptionBlocks.get(idx);
                 if (blk.singletonAnchors().isEmpty()) {
@@ -1151,14 +1152,14 @@ public final class JvmLogCompressor {
                 }
                 String fullEntry = "--- Chain #" + (idx + 1) + " ---\n" + blk.fullText() + "\n";
                 int fullEntryBytes = utf8Length(fullEntry);
-                int needed = (reservedChainBytes == 0 ? utf8Length(chainsHeader) : 0)
-                        + fullEntryBytes + chainReserveForNotice;
-                if (projectedChainBytes + fullEntryBytes + chainReserveForNotice <= remainingBodyBytes - reservedChainBytes) {
+                int needed = (reservedChainBytes == 0 ? utf8Length(chainsHeader) + chainReserveForNotice : 0)
+                        + fullEntryBytes;
+                if (reservedChainBytes + needed <= remainingBodyBytes) {
                     for (AnchorGroup g : blk.singletonAnchors()) {
                         g.emittedInStack = true;
                     }
                     reservedChainBytes += needed;
-                    projectedChainBytes += fullEntryBytes;
+                    reservedChainIndices.add(idx);
                 }
             }
             remainingBodyBytes -= reservedChainBytes;
@@ -1248,19 +1249,31 @@ public final class JvmLogCompressor {
             // Release the reserved chain bytes now that Priority 3 (Exception & Caused-By Chains) renders.
             remainingBodyBytes += reservedChainBytes;
 
-            // Priority 3: Exception & Caused-By Chains (fallback to compact cause-only lines before dropping whole chain)
+            // Priority 3: Exception & Caused-By Chains (render reserved singleton-anchor chains FIRST so
+            // earlier oversized generic chains can never starve protected OOM/Spring anchors, then render
+            // remaining chains in original order with compact cause-only fallback before skipping).
             if (!exceptionBlocks.isEmpty()) {
                 if (remainingBodyBytes > utf8Length(chainsHeader)) {
                     StringBuilder sec = new StringBuilder(chainsHeader);
                     int used = utf8Length(chainsHeader);
                     int emittedChains = 0;
                     int omittedChains = Math.max(0, totalExceptionBlocksSeen - exceptionBlocks.size());
-                    int reserve = 90;
+                    int reserve = chainReserveForNotice;
+                    List<Integer> renderOrder = new ArrayList<>(exceptionBlocks.size());
+                    for (Integer rIdx : reservedChainIndices) {
+                        renderOrder.add(rIdx);
+                    }
                     for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
+                        if (!reservedChainIndices.contains(idx)) {
+                            renderOrder.add(idx);
+                        }
+                    }
+                    for (int pos = 0; pos < renderOrder.size(); pos++) {
+                        int idx = renderOrder.get(pos);
                         ExceptionBlock blk = exceptionBlocks.get(idx);
                         String entry = "--- Chain #" + (idx + 1) + " ---\n" + blk.fullText() + "\n";
                         int entryBytes = utf8Length(entry);
-                        boolean more = idx + 1 < exceptionBlocks.size() || omittedChains > 0;
+                        boolean more = pos + 1 < renderOrder.size() || omittedChains > 0;
                         if (used + entryBytes + (more ? reserve : 0) <= remainingBodyBytes) {
                             sec.append(entry);
                             used += entryBytes;
@@ -1278,9 +1291,8 @@ public final class JvmLogCompressor {
                             omissionNoticeEmitted = true;
                             continue;
                         }
-                        omittedChains += (exceptionBlocks.size() - idx);
+                        omittedChains++;
                         anyBudgetOmission = true;
-                        break;
                     }
                     boolean noticeAppended = false;
                     if (omittedChains > 0) {
