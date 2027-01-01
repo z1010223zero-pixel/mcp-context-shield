@@ -2238,4 +2238,81 @@ class ProtocolAndSecurityTest {
         ).forwardToUpstream());
         assertEquals(1, handler.totalInFlightClientCount());
     }
+
+    @Test
+    void cs011ProtocolHandlerEnforcesSummaryBudgetAndUncachedNoHandleContract(@TempDir Path tmp) throws Exception {
+        // 1. Verify YAML config parses maxSummaryBytes
+        Path cfgYaml = tmp.resolve("shield-cs011.yaml");
+        Files.writeString(cfgYaml, """
+                strictMode: true
+                thresholdBytes: 1024
+                cacheMaxBytes: 1048576
+                maxSummaryBytes: 2048
+                compressAllowlist:
+                  - fetch_log
+                """, java.nio.charset.StandardCharsets.UTF_8);
+        ShieldConfig yamlCfg = ShieldConfig.loadYaml(cfgYaml);
+        assertEquals(2048, yamlCfg.maxSummaryBytes());
+
+        // 2. Dense repeated fault payload above threshold must stay <= maxSummaryBytes and < scrubbedBytes
+        RedactionEngine redactor = new RedactionEngine();
+        EvidenceStore store = new EvidenceStore(yamlCfg.cacheTtlSeconds(), yamlCfg.cacheMaxBytes());
+        McpProtocolHandler handler = new McpProtocolHandler(
+                yamlCfg, redactor, store,
+                new JvmLogCompressor(yamlCfg.businessPackagePrefixes(), yamlCfg.maxSummaryBytes()),
+                new StatsLogger(null), "s-cs011", "u-cs011"
+        );
+        // Observe tools/list catalog first
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        handler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_log\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+
+        StringBuilder denseLog = new StringBuilder();
+        for (int i = 1; i <= 120; i++) {
+            denseLog.append("java.lang.OutOfMemoryError: synthetic-heap-failure-").append(i)
+                    .append(" detail=").append("a".repeat(120)).append("\n");
+        }
+        String rawPayload = denseLog.toString();
+        int rawBytes = rawPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+
+        handler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_log\",\"arguments\":{}}}");
+        com.fasterxml.jackson.databind.node.ObjectNode upstreamResp = new ObjectMapper().createObjectNode();
+        upstreamResp.put("jsonrpc", "2.0");
+        upstreamResp.put("id", 2);
+        com.fasterxml.jackson.databind.node.ObjectNode resultObj = upstreamResp.putObject("result");
+        resultObj.putArray("content").addObject().put("type", "text").put("text", rawPayload);
+
+        String clientResp = handler.onUpstreamMessage(new ObjectMapper().writeValueAsString(upstreamResp)).respondToClient();
+        String summary = new ObjectMapper().readTree(clientResp).path("result").path("content").get(0).path("text").asText();
+        int summaryBytes = summary.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertTrue(summaryBytes <= 2048, "Protocol summary must respect maxSummaryBytes=2048, got " + summaryBytes);
+        assertTrue(summaryBytes < rawBytes, "Protocol summary must be strictly smaller than source payload");
+        assertTrue(summary.contains("L1: java.lang.OutOfMemoryError: synthetic-heap-failure-1"));
+        assertTrue(summary.contains("Verify Evidence On Demand"));
+
+        // 3. Over-capacity uncached response under tight budget must NEVER claim a readable handle
+        ShieldConfig tightUncachedCfg = new ShieldConfig(
+                true, false, 1024,
+                Set.of(), Set.of(), Set.of("fetch_log"),
+                "shield_", 900L, 512L,
+                List.of("com.erp."), null, 700
+        );
+        EvidenceStore tinyStore = new EvidenceStore(tightUncachedCfg.cacheTtlSeconds(), tightUncachedCfg.cacheMaxBytes());
+        McpProtocolHandler uncachedHandler = new McpProtocolHandler(
+                tightUncachedCfg, redactor, tinyStore,
+                new JvmLogCompressor(tightUncachedCfg.businessPackagePrefixes(), tightUncachedCfg.maxSummaryBytes()),
+                new StatsLogger(null), "s-cs011-uc", "u-cs011-uc"
+        );
+        uncachedHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}");
+        uncachedHandler.onUpstreamMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"fetch_log\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        uncachedHandler.onClientMessage("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_log\",\"arguments\":{}}}");
+
+        String ucResp = uncachedHandler.onUpstreamMessage(new ObjectMapper().writeValueAsString(upstreamResp)).respondToClient();
+        String ucSummary = new ObjectMapper().readTree(ucResp).path("result").path("content").get(0).path("text").asText();
+        int ucBytes = ucSummary.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertTrue(ucBytes <= 700, "Uncached tight summary must stay <= 700 bytes, got " + ucBytes);
+        assertTrue(ucSummary.contains("handle_id: NONE (OVER_CAPACITY)"));
+        assertFalse(ucSummary.contains("Verify Evidence On Demand"));
+        assertFalse(ucSummary.contains("shield_read_chunk"));
+        assertFalse(ucSummary.contains("shield_search_output"));
+    }
 }
