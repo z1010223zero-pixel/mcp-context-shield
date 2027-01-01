@@ -5,9 +5,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,6 +45,7 @@ public final class StatsLogger {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private static final Object APPEND_LOCK = new Object();
+    private static final int MAX_ROW_BYTES = 64 * 1024;
     private static final Set<String> ACTIONS = allowedActions();
 
     private static Set<String> allowedActions() {
@@ -69,10 +71,10 @@ public final class StatsLogger {
 
     public static Totals aggregate(Path path) throws IOException {
         long calls = 0, compressed = 0, denied = 0, redactions = 0, rawTok = 0, outTok = 0;
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                Files.newInputStream(path), StandardCharsets.UTF_8))) {
+        try (var reader = new BufferedInputStream(Files.newInputStream(path))) {
+            byte[] buffer = new byte[MAX_ROW_BYTES];
             String line;
-            while ((line = reader.readLine()) != null) {
+            while ((line = readRow(reader, buffer)) != null) {
                 if (line.isBlank()) continue;
                 JsonNode row;
                 try {
@@ -93,6 +95,19 @@ public final class StatsLogger {
             }
         }
         return new Totals(calls, compressed, denied, redactions, rawTok, outTok);
+    }
+
+    private static String readRow(InputStream in, byte[] buffer) throws IOException {
+        int length = 0;
+        boolean oversized = false;
+        int b;
+        while ((b = in.read()) != -1 && b != '\n' && b != '\r') {
+            // Keep draining oversized rows so a suffix cannot become a separate event.
+            if (length < buffer.length) buffer[length++] = (byte) b;
+            else oversized = true;
+        }
+        if (oversized) return "";
+        return b == -1 && length == 0 ? null : new String(buffer, 0, length, StandardCharsets.UTF_8);
     }
 
     private static boolean isCount(JsonNode node) {
@@ -136,11 +151,26 @@ public final class StatsLogger {
             row.put("latencyMs", latencyMs);
             String line = MAPPER.writeValueAsString(row) + "\n";
             synchronized (APPEND_LOCK) {
+                // Separate the new event from a partial write left by a crash.
+                if (needsSeparator(logPath)) line = "\n" + line;
                 Files.writeString(logPath, line, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             }
         } catch (IOException ignored) {
             // Metrics logging must never break proxy data plane
+        }
+    }
+
+    private static boolean needsSeparator(Path path) {
+        if (Files.notExists(path)) return false;
+        try (var channel = Files.newByteChannel(path)) {
+            long size = channel.size();
+            if (size == 0) return false;
+            ByteBuffer last = ByteBuffer.allocate(1);
+            return channel.position(size - 1).read(last) != 1 || last.get(0) != '\n';
+        } catch (IOException ignored) {
+            // Append-only permissions may prevent inspecting the tail.
+            return true;
         }
     }
 }

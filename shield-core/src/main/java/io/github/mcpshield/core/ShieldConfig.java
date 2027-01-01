@@ -5,6 +5,7 @@ import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.error.YAMLException;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -36,6 +37,7 @@ public record ShieldConfig(
         int maxSummaryBytes
 ) {
     public static final int DEFAULT_MAX_SUMMARY_BYTES = JvmLogCompressor.DEFAULT_MAX_SUMMARY_BYTES;
+    private static final int MAX_YAML_BYTES = 1024 * 1024;
 
     // Keep the runner's minimum and leave room for its 16x drain limit.
     public static int normalizeStderrLineChars(int chars) {
@@ -136,7 +138,12 @@ public record ShieldConfig(
         options.setAllowDuplicateKeys(false);
         Yaml yaml = new Yaml(new SafeConstructor(options));
         try (InputStream in = Files.newInputStream(path)) {
-            Object root = yaml.load(in);
+            // Bound the input itself, including comments and multibyte text.
+            byte[] bytes = in.readNBytes(MAX_YAML_BYTES + 1);
+            if (bytes.length > MAX_YAML_BYTES) {
+                throw new IOException("Configuration exceeds 1 MiB");
+            }
+            Object root = yaml.load(new ByteArrayInputStream(bytes));
             if (root == null) {
                 return defaults();
             }
