@@ -279,3 +279,15 @@ CS008仍PARTIAL（真实同预算三臂/真实Modern客户端/usage），#1–6�
 - **CS-008 PARTIAL；CS-011余P2 PARTIAL；CS-014 P2 OPEN**：相关源码/测试均未改，维持原门槛。历史绿色5813b17 CI上的8组合成样本112097→3621（估算96.77%）包含固定read_chunk成本，40/40是指定证据行摘要与读取块匹配、8/8含6个正例与2个拒判负控，零泄漏仅内建合成标记。README现列9720为自制固定25行首尾基线（每组1215，未给真实竞品/模型检索机会），2个拒判样本的基线MISS按固定规则赋值，并不是模型误诊。不能外推实际账单/模型准确率/普适安全。两份示例配置仅模板，不能据此确认Claude/Cursor/OpenCode真实客户端或成熟Modern验证。历史CI通过不能替代本SHA验收。
 
 CS012/013及旧#1–6限定结案不变。仅维护独立审计文档；本轮未执行代码、API、触发CI或修改发布。
+
+
+## 审核记录 025 · 2027-01-01（UTC+8） — post-preview repairs
+
+审核对象：main `c95faedd398f5bb8e63f97a31617fae139c449a6`（相对024 +2/-0，8文件），GPT-6.2 Astra Ultra独立复核。[CI53101394758/job164434968176](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53101394758/job/164434968176) Temurin21：core76（28 compressor+37 protocol/security+8 redaction+3 budget）+stdio26（官方SDK E2E1+CLI4+subprocess21）+eval2=104/104，零失败/跳过；shaded package及真实构建JAR离线Stage1 smoke通过，10/10固定样本证据召回、估算143298→11229、合成泄漏0、p95 206.89ms、进程组clean、LLM self-test 0 API。Stage2 8/8合成，40/40固定摘要/读取锚，112097→3629估算96.76%（此前旧数据96.77%），非实际模型账单。当前[预发布](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍指向旧2361fbd，tag/资产元数据未改（JAR SHA256 749a45d3c194dc11ca34941cc3071dfedba51e8bb583dfb4bb04da6a966ce26b）；旧版失败CI不能由新版主干绿CI消除。
+
+- **CS-015 P1 VERIFIED（主干，原生成句柄往返门槛）**：EvidenceStore:156–211生成80-bit SecureRandom、不与当前隐私规则冲突的opaque ID；McpProtocolHandler:978–994按最终过滤后的显示文本计量。ProtocolAndSecurityTest:2318起的独立旧式合成负控、10000新ID过滤兼容检查、注入固定ID的strict summary→read_chunk L41/L43→search L43、实际最终字节统计、不同会话拒绝和61s TTL到期均随CI通过；官方Classic SDK真实子进程也通过并先检查isError。eval/stage1_head_to_head.py:37,353接收新句柄，stage1_llm_eval.py:427消费前者JSON，无二次旧格式解析。原缺陷得到有限验证，未证明旧CI实际返回值的唯一根因、任意未来过滤规则或绝对零碰撞。此次是main验收，非旧发布附件或成熟Modern客户端验收。
+- **CS-011 P2 PARTIAL**：Test:553–581原单个OOM+80 GC/1024B及含omitted普通正文/512B回归通过，根因预留机制改善原混合段路径，硬上限保持VERIFIED。仍有前置链争用：JvmLogCompressor:969–995,1036–1039保持全部原因行及原顺序，1147–1167只为有singleton的链预留及抑制其failure anchor，1248–1283释放池后从首链顺序渲染并可能提前break。普通长嵌套异常链在前（其compact文本也超过预算），空行后短独立OOM+业务帧；短OOM能够预留，但首长链使其无法到达，1285–1296,1440–1455已有省略提示也可能不进入compact fallback。静态反例，不声称本轮实测；补长普通链和短OOM两个顺序、混合候选及exact anchor回归，真正优先/保护已预留条目。
+- **CS-014 P2 VERIFIED（原标准时间戳记录边界）**：JvmLogCompressor:719–732,738–779在新记录关闭前事件、重置状态，未解析事件计数及EOF进入1078–1083不足标记；Test:584–608前孤立503+后不相关时间戳异常负控、连续一链业务帧和原因正控随CI通过。邻近endpoint仅hints、不保证请求身份或非标准时间戳/交错线程归因，符合EXTRACTOR_CONTRACTS范围。
+- **CS-008 PARTIAL**：新的真实JAR smoke是有限离线证据召回。stage1_head_to_head.py:211–217尚未检查result.isError；353–367无handle会跳过分页且召回合并summary/chunk；471–474仅按漏泄/召回门槛。不能单从10/10推导每次分页无错误；必需分页场景须明确验证句柄、isError、预期行及检索轮次。Java E2E才是本次明确分页/检索成功证据。真实等预算多轮模型/成熟Modern独立客户端仍待。其余旧#1–6和CS012/013保持限定结案。
+
+仅维护审计文档，未执行项目代码/API、触发CI或发布。
