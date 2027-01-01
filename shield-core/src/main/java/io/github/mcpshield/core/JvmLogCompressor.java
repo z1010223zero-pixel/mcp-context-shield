@@ -2,10 +2,13 @@ package io.github.mcpshield.core;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,7 +35,21 @@ public final class JvmLogCompressor {
     private static final Pattern EXCEPTION_HEADER = Pattern.compile(
             "(?i)(?:Exception|Error|Throwable)(?:\\s*[:\\]]|\\s*$)"
     );
-    private static final Pattern CAUSED_BY = Pattern.compile("^\\s*Caused by:\\s*(.+)$");
+    private static final Pattern CAUSED_BY = Pattern.compile("^\\s*Caused by:\\s*(\\S.*)$");
+    private static final Pattern OOM = Pattern.compile("\\bjava\\.lang\\.OutOfMemoryError:\\s*\\S");
+    private static final Pattern GC_EVENT = Pattern.compile(
+            "(?i)\\b(?:GC(?:\\(\\d+\\))?\\s+pause|Full GC|Pause (?:Young|Full|Remark|Cleanup|Mixed))\\b");
+    private static final Pattern DURATION = Pattern.compile(
+            "(?i)(?<![\\w.+-])(\\d{1,12}(?:\\.\\d{1,12})?)\\s*(ms|s|secs?)\\b");
+    private static final int SPIKE_MS = 500;
+    private static final int MAX_SPIKES = 8;
+    private static final Pattern BEAN_FAILURE = Pattern.compile(
+            "BeanCreationException|UnsatisfiedDependencyException|Error creating bean");
+    private static final Pattern CONCRETE_CAUSE = Pattern.compile(
+            "Caused by:\\s*(?:[\\w$]+\\.)*+(?!BeanCreationException\\b|UnsatisfiedDependencyException\\b)"
+                    + "[\\w$]+(?:Exception|Error|Throwable)\\b");
+    private static final Pattern TRUNCATED = Pattern.compile(
+            "(?i)\\btruncated\\b|Caused by:\\s*$|^\\s*(?:\\.\\.\\.|…)\\s*$");
     private static final Pattern STACK_FRAME = Pattern.compile("^\\s*at\\s+([\\w.$]+)\\(([^)]*)\\)");
     private static final Pattern THREAD_STATE = Pattern.compile("java\\.lang\\.Thread\\.State:\\s*([A-Z_]+)");
     private static final Pattern LOCK_LINE = Pattern.compile("^\\s*-\\s*(waiting to lock|locked|parking to wait for)\\s+<([^>]+)>\\s*(.*)$");
@@ -57,6 +74,111 @@ public final class JvmLogCompressor {
 
     private final List<String> businessPackagePrefixes;
 
+    // Scan independently of the generic stack/signal budgets. A cause may have no
+    // following frame, or be buried inside a block skipped by the main loop.
+    private static final class FaultEvidence {
+        private record Pause(int index, double ms) {}
+
+        final BitSet anchors = new BitSet();
+        final BitSet pauses = new BitSet();
+        final BitSet timedPauses = new BitSet();
+        int spikeCount;
+        boolean oom;
+        boolean startup;
+        boolean rootCause;
+        boolean truncated;
+
+        FaultEvidence(String[] lines) {
+            // Keep the longest pauses, preferring earlier lines on equal durations.
+            var longest = new PriorityQueue<>(Comparator.comparingDouble(Pause::ms)
+                    .thenComparingInt(p -> -p.index()));
+            boolean hintPending = false;
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                truncated |= TRUNCATED.matcher(line).find();
+                if (OOM.matcher(line).find()) {
+                    oom = true;
+                    anchors.set(i);
+                }
+                double ms = pauseMillis(line);
+                if (ms >= 0) {
+                    timedPauses.set(i);
+                }
+                if (ms > SPIKE_MS) {
+                    spikeCount++;
+                    longest.add(new Pause(i, ms));
+                    if (longest.size() > MAX_SPIKES) {
+                        longest.remove();
+                    }
+                }
+                boolean bean = BEAN_FAILURE.matcher(line).find();
+                if (bean || line.contains("APPLICATION FAILED TO START")) {
+                    startup = true;
+                    anchors.set(i);
+                }
+                if (!startup || line.isBlank()) {
+                    continue;
+                }
+                String text = line.strip();
+                boolean hint = text.startsWith("Description:") || text.startsWith("Action:");
+                if (hint || hintPending) {
+                    anchors.set(i);
+                }
+                hintPending = text.equals("Description:") || text.equals("Action:");
+                if (line.contains("Caused by:")) {
+                    anchors.set(i);
+                    // Wrapper exceptions still need a concrete nested cause.
+                    rootCause = CONCRETE_CAUSE.matcher(line).find();
+                }
+            }
+            for (Pause pause : longest) {
+                pauses.set(pause.index());
+            }
+        }
+
+        private static double pauseMillis(String line) {
+            Matcher event = GC_EVENT.matcher(line);
+            if (!event.find()) {
+                return -1;
+            }
+            // Start after the event name so an uptime prefix cannot count as the pause.
+            Matcher duration = DURATION.matcher(line);
+            if (!duration.find(event.end())) {
+                return -1;
+            }
+            return Double.parseDouble(duration.group(1))
+                    * ("ms".equalsIgnoreCase(duration.group(2)) ? 1 : 1000);
+        }
+
+        String stackLine(String[] lines, int index) {
+            if (anchors.get(index)) {
+                anchors.clear(index); // Already emitted in this stack, avoid duplicates.
+                return lines[index];
+            }
+            return trimLine(lines[index], 240);
+        }
+
+        void appendTo(StringBuilder out, String[] lines) {
+            if (!anchors.isEmpty()) {
+                out.append("\n## ").append(oom && startup ? "OOM / Spring Boot" : oom ? "OOM" : "Spring Boot")
+                        .append(" Failure Evidence\n");
+                appendLines(out, lines, anchors);
+            }
+            if (!pauses.isEmpty()) {
+                out.append("\n## GC Pause Spikes (> ").append(SPIKE_MS).append(" ms, longest ")
+                        .append(pauses.cardinality()).append(" of ").append(spikeCount).append(")\n");
+                // Preserve the entire record including before->after(total) and units.
+                appendLines(out, lines, pauses);
+            }
+        }
+
+        private static void appendLines(StringBuilder out, String[] lines, BitSet selected) {
+            for (int i = selected.nextSetBit(0); i >= 0; i = selected.nextSetBit(i + 1)) {
+                out.append("L").append(i + 1).append(": ").append(lines[i]).append('\n');
+            }
+        }
+    }
+
     public JvmLogCompressor(List<String> businessPackagePrefixes) {
         this.businessPackagePrefixes = businessPackagePrefixes == null ? List.of() : List.copyOf(businessPackagePrefixes);
     }
@@ -72,6 +194,7 @@ public final class JvmLogCompressor {
         String[] lines = safeText.split("\n", -1);
         int totalLines = lines.length;
         int rawBytes = safeText.getBytes(StandardCharsets.UTF_8).length;
+        FaultEvidence faults = new FaultEvidence(lines);
 
         String firstTs = null;
         String lastTs = null;
@@ -83,8 +206,8 @@ public final class JvmLogCompressor {
         Map<String, String> lockFirstLine = new LinkedHashMap<>();
 
         boolean hasBusinessStack = false;
-        boolean hasCausedByChain = false;
-        boolean hasJvmSignal = false;
+        boolean hasCausedByChain = faults.rootCause;
+        boolean hasJvmSignal = faults.oom || !faults.pauses.isEmpty();
         boolean hasLockContention = false;
 
         int i = 0;
@@ -128,7 +251,7 @@ public final class JvmLogCompressor {
             if (looksLikeStackStart && exceptionBlocks.size() < 8) {
                 StringBuilder block = new StringBuilder();
                 int blockStart = lineNo;
-                block.append("L").append(lineNo).append(": ").append(trimLine(line, 240));
+                block.append("L").append(lineNo).append(": ").append(faults.stackLine(lines, i));
                 int j = i + 1;
                 int nonBizKeptInCause = 0;
                 int foldedFramework = 0;
@@ -148,7 +271,7 @@ public final class JvmLogCompressor {
                         }
                         hasCausedByChain = true;
                         nonBizKeptInCause = 0;
-                        block.append("\nL").append(nextNo).append(": ").append(trimLine(next, 240));
+                        block.append("\nL").append(nextNo).append(": ").append(faults.stackLine(lines, j));
                         j++;
                     } else if (sfM.find()) {
                         String clsMethod = sfM.group(1);
@@ -203,7 +326,7 @@ public final class JvmLogCompressor {
             }
 
             // Standalone JVM / operational signal lines (including mid-log!)
-            if (JVM_SIGNAL.matcher(line).find()) {
+            if (!faults.anchors.get(i) && !faults.timedPauses.get(i) && JVM_SIGNAL.matcher(line).find()) {
                 hasJvmSignal = true;
                 if (jvmSignals.size() < 20) {
                     jvmSignals.add("L" + lineNo + ": " + trimLine(line, 240));
@@ -228,8 +351,8 @@ public final class JvmLogCompressor {
             }
         }
 
-        boolean insufficientEvidence = !hasBusinessStack && !hasCausedByChain && !hasLockContention
-                && exceptionBlocks.isEmpty();
+        boolean insufficientEvidence = faults.truncated || (faults.startup && !faults.rootCause && !faults.oom)
+                || (!faults.oom && !hasCausedByChain && !hasLockContention && exceptionBlocks.isEmpty());
         boolean cached = handleId != null && !handleId.isBlank();
 
         StringBuilder out = new StringBuilder();
@@ -247,11 +370,12 @@ public final class JvmLogCompressor {
                 .append(", has_lock_contention=").append(hasLockContention).append('\n');
 
         if (insufficientEvidence) {
-            out.append("\nINSUFFICIENT_EVIDENCE_WARNING: No business stack frames, Caused-by chain, or lock contention found. ")
+            out.append("\nINSUFFICIENT_EVIDENCE_WARNING: Evidence is incomplete or lacks a clear cause. ")
                     .append("Do NOT infer a memory leak, GC bug, or root cause from a generic symptom or idle threads alone; ")
                     .append("verify raw lines or report insufficient evidence.\n");
         }
 
+        faults.appendTo(out, lines);
         if (!exceptionBlocks.isEmpty()) {
             out.append("\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n");
             for (int idx = 0; idx < exceptionBlocks.size(); idx++) {
@@ -289,7 +413,8 @@ public final class JvmLogCompressor {
             }
         }
 
-        if (exceptionBlocks.isEmpty() && threadStateCounts.isEmpty() && jvmSignals.isEmpty()) {
+        if (exceptionBlocks.isEmpty() && threadStateCounts.isEmpty() && jvmSignals.isEmpty()
+                && faults.anchors.isEmpty() && faults.pauses.isEmpty()) {
             out.append("\n## Head & Tail Excerpt (No JVM fault patterns detected)\n");
             int headEnd = Math.min(totalLines, 12);
             for (int k = 0; k < headEnd; k++) {
@@ -343,7 +468,7 @@ public final class JvmLogCompressor {
         return false;
     }
 
-    private String trimLine(String line, int maxLen) {
+    private static String trimLine(String line, int maxLen) {
         String cleaned = line.replace("\r", "");
         return cleaned.length() <= maxLen ? cleaned : cleaned.substring(0, maxLen) + "...";
     }

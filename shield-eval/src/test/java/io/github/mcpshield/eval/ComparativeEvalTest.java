@@ -99,16 +99,26 @@ class ComparativeEvalTest {
 
     @Test
     void runTenCaseOfflineComparativeEvaluation() {
+        evaluate(FaultFixtures.allCases(), false);
+    }
+
+    @Test
+    void stage2ExactEvidenceAndCompression() {
+        evaluate(FaultFixtures.stage2Cases(), true);
+    }
+
+    private void evaluate(List<FaultFixtures.FaultCase> cases, boolean stage2) {
         RedactionEngine redactor = new RedactionEngine();
         JvmLogCompressor compressor = new JvmLogCompressor(List.of("com.erp."));
         EvidenceStore store = new EvidenceStore(900L, 16 * 1024 * 1024L);
 
-        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (10 Java/JVM Fault Cases, Blind Summary Anchors, 0 LLM Quota) ===");
+        System.out.println("\n=== OFFLINE COMPARATIVE EVALUATION REPORT (" + cases.size()
+                + " Java/JVM Fault Cases, Blind Summary Anchors, 0 LLM Quota) ===");
         System.out.printf("%-36s | %-7s | %-11s | %-9s | %-11s | %-24s | %-8s%n",
                 "Case", "RawTok", "HeadTailTok", "HT Recall", "ShieldTok*", "BlindRecall", "Secrets0");
         System.out.println("-".repeat(124));
 
-        for (FaultFixtures.FaultCase fc : FaultFixtures.allCases()) {
+        for (FaultFixtures.FaultCase fc : cases) {
             int rawTokens = StatsLogger.estimateTokens(fc.rawLog());
 
             // Baseline: built-in head/tail (first 25 + last 25 lines)
@@ -148,7 +158,7 @@ class ComparativeEvalTest {
 
             // Verify ZERO injected secrets remain in summary OR any cached chunk
             boolean zeroSecretLeak = fc.injectedSecrets().stream()
-                    .noneMatch(sec -> shSummary.contains(sec) || verifiedText.contains(sec));
+                    .noneMatch(sec -> shSummary.contains(sec) || verifiedText.contains(sec) || red.redactedText().contains(sec));
 
             System.out.printf("%-36s | %-7d | %-11d | %-9s | %-11d | %-24s | %-8s%n",
                     fc.id(), rawTokens, htTokens,
@@ -160,6 +170,31 @@ class ComparativeEvalTest {
             assertTrue(shRecalled, "Shield failed to recall required evidence for " + fc.id());
             assertTrue(exactLinePreserved, "Blind chunks " + blindAnchors + " missed expected L" + fc.expectedRootCauseLine() + " for " + fc.id());
             assertTrue(zeroSecretLeak, "Secret leaked in " + fc.id());
+            if (stage2) {
+                assertTrue(shTotalTokens * 10 <= rawTokens, "Expected >=90% savings including verification");
+                assertEquals(fc.isNegativeControl(), shSummary.contains("INSUFFICIENT_EVIDENCE_WARNING"));
+                String[] original = fc.rawLog().split("\n", -1);
+                String[] scrubbed = red.redactedText().split("\n", -1);
+                assertEquals(original.length, scrubbed.length);
+                // Score only AFTER blind reads. Require the full line, not just its number.
+                for (int i = 0; i < original.length; i++) {
+                    if (fc.requiredEvidenceSubstrings().contains(original[i]) || i + 1 == fc.expectedRootCauseLine()) {
+                        String anchor = "L" + (i + 1) + ": " + scrubbed[i];
+                        assertTrue(shSummary.lines().anyMatch(anchor::equals), "Missing summary L" + (i + 1));
+                        assertTrue(verifiedText.lines().anyMatch(anchor::equals), "Missing blind chunk L" + (i + 1));
+                    }
+                }
+                if (!fc.injectedSecrets().isEmpty()) {
+                    assertTrue(shSummary.contains("Invalid datasource password=[REDACTED"));
+                    assertTrue(verifiedText.contains("Invalid datasource password=[REDACTED"));
+                    for (String secret : fc.injectedSecrets()) {
+                        assertTrue(fc.rawLog().contains(secret));
+                        var search = store.search("eval_sess", "eval_up", handle, secret, false, 0, 1);
+                        assertEquals(EvidenceStore.Status.OK, search.status());
+                        assertEquals(0, search.totalMatches());
+                    }
+                }
+            }
             if (fc.isNegativeControl()) {
                 assertTrue(comp.insufficientEvidence(), "Negative control must flag insufficientEvidence=true");
             } else {

@@ -3,8 +3,7 @@ package io.github.mcpshield.eval;
 import java.util.List;
 
 /**
- * 10 realistic synthetic Java/JVM troubleshooting log fixtures (50-95 KB each),
- * including Cases 5 & 10 as negative controls where the ONLY correct answer is INSUFFICIENT_EVIDENCE.
+ * Synthetic JVM logs. allCases() is the frozen ten-case Stage 1 export (CS-008).
  */
 public final class FaultFixtures {
 
@@ -32,6 +31,51 @@ public final class FaultFixtures {
                 case9KafkaDeserializationPoisonPill(),
                 case10NegativeTruncatedNoiseOnly()
         );
+    }
+
+    public static List<FaultCase> stage2Cases() {
+        return List.of(
+                buried("case11_oom_gc_spikes", "GC overhead limit exceeded", 2, List.of(), """
+                        [51.123s][info][gc] GC(98) Pause Young (Normal) 992M->958M(1024M) 750.25ms
+                        [52.500s][info][gc] GC(99) Pause Full (G1 Compaction Pause) 1019M->997M(1024M) 1.235s
+                        java.lang.OutOfMemoryError: GC overhead limit exceeded
+                        """),
+                buried("case12_spring_startup", "Missing payments.endpoint", 3, List.of(), """
+                        APPLICATION FAILED TO START
+                        org.springframework.beans.factory.UnsatisfiedDependencyException: Error creating bean with name 'checkout'
+                        Caused by: org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'gateway'
+                        Caused by: java.lang.IllegalArgumentException: Could not resolve placeholder 'payments.endpoint'
+                        Description:
+
+                        Missing payments.endpoint for the active profile.
+                        Action:
+
+                        Set payments.endpoint before restarting.
+                        """),
+                buried("case13_redacted_bean", "Invalid datasource", 5,
+                        List.of("DUMMY_PEM_CONTENT", "DUMMY_DB_PASSWORD"), """
+                        -----BEGIN PRIVATE KEY-----
+                        DUMMY_PEM_CONTENT
+                        -----END PRIVATE KEY-----
+                        APPLICATION FAILED TO START
+                        BeanCreationException: Error creating bean with name 'orders'
+                        Caused by: java.lang.IllegalStateException: Invalid datasource password=DUMMY_DB_PASSWORD
+                        """),
+                buried("case14_truncated_startup", "INSUFFICIENT_EVIDENCE", -1, List.of(), """
+                        APPLICATION FAILED TO START
+                        BeanCreationException: Error creating bean with name 'billing'
+                        Caused by: [output truncated]
+                        """)
+        );
+    }
+
+    private static FaultCase buried(String id, String verdict, int rootOffset, List<String> secrets, String evidence) {
+        String noise = "[44.000s][info][gc] GC(42) Pause Young (Normal) (G1 Evacuation Pause) 256M->64M(1024M) 9.1ms\n"
+                .repeat(300);
+        List<String> required = evidence.lines().filter(s -> !s.isBlank() && !s.contains("PRIVATE KEY")
+                && !s.contains("DUMMY_")).toList();
+        return new FaultCase(id, id, verdict, rootOffset < 0, required,
+                rootOffset < 0 ? 0 : 301 + rootOffset, secrets, noise + evidence + noise);
     }
 
     private static FaultCase case1MidLogCausedBy() {
