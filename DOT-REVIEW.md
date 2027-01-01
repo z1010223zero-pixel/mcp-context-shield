@@ -244,3 +244,14 @@ PROTOCOL_MATRIX 已修正 SDK 单页/无撞名的范围；外部交互客户端�
 - **CS-012 P2 OPEN — startup evidence attribution.** JvmLogCompressor:95–132,354–375 用全局 startup/rootCause/oom 处理整个输入，后续不同事件的 Caused by 可影响较早启动事件的证据不足判断；反向也可覆盖先前有效根因。TRUNCATED:51–52,98 将任意异常正文中的 truncated 字样视作截断，不能可靠区分真实缺失。按事件/因果链边界保守归属，不能合并无关证据；测试单链正控、跨事件正反排序、真实截断与异常正文中的同名词，明确未知而非推断根因。没有实测误诊。
 - **CS-013 P2 OPEN — GC duration attribution.** JvmLogCompressor:40–43,139–150 取事件名称之后首个时长，而非格式确定的事件总时长。包含多个时长的 legacy GC 嵌套记录可因子阶段时长较短而漏掉实际超过500ms的整次暂停，并影响top8排序。仅支持可判定格式并记录精确来源，不能确定则标 unknown；加入外层/子阶段时长不同的正负例、边界500/500.001ms与排序、真实旧版和新版HotSpot文本。无独立执行证明。
 - **CS-008 PARTIAL**：Stage2新增离线证据回收/预算断言为实际改善，不能替代同任务同预算三臂真实盲测、真实第三方Modern客户端及各轮次usage覆盖。CS001–007/009/010与#1–6维持原限定VERIFIED/CLOSED；本轮未新增或重开Issue。
+
+
+## 审核记录 022 · 2027-01-01（UTC+8） — Stage 2 fixes
+
+审核对象：main `92ed4b6c15e9d74d28555a70619bbfa870480a62`（相对Audit021向前2、落后0，8文件）；独立模型 GPT-6.2 Astra Ultra。[CI 53082254719/job164374527502](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53082254719/job/164374527502) Temurin21，49 core+26 stdio+2 eval=77/77、零失败/跳过，13 compressor、36 protocol/security、21 subprocess；离线原10+新4样本继续通过，Stage2估算含盲取486/458/462/504，四个固定合成输入。Python Stage1 10/10，p95 340.97ms，进程组clean，0 API；单次环境数据不证明性能回归。未运行代码。
+
+- **CS-011 · P1 bounded-size gate VERIFIED；剩余 P2 PARTIAL**：ShieldConfig:21–39新增maxSummaryBytes（最小512，默认8192）；McpProtocolHandler:975–991默认大响应的预算也小于已脱敏源字节数；JvmLogCompressor:773–988总体UTF-8硬限制与缓存状态。JvmLogCompressorTest:94–151及ProtocolAndSecurityTest:2243–2316覆盖重复计数、独特多字节长行、真实handler响应缓存/超容量、严格字节上限，原大输出P1已修。剩余证据保真问题：JvmLogCompressor:321–325,343–347,667,687先将单例关键证据标为emittedInStack；:848–856若整个长业务栈不入预算则丢整链，原本足以容纳的根因锚点也丢失。:352–407可只写section标题而遗漏计数通知；:815–972 anyBudgetOmission只赋值未最终使用，:977–988只在总量超限才fallback。最小合法预算512下，缓存成功且重复OOM日志仅有约35字节body空间时，标题可容纳、证据及省略说明均不可容纳；最终仍在预算内且缺遗漏标记。要求至少通用省略/不可恢复说明始终保留、实际成功加入输出才标emitted、优先根因行而非整栈原子丢弃；补512B cached/uncached及超长业务链正负例。静态推导，非已观察故障。
+- **CS-012 P2 PARTIAL**：JvmLogCompressor:214–299的新链状态及:77–82结构截断匹配，通过JvmLogCompressorTest:155–211原正反跨普通记录、SQL Data truncated与真实截断对照。仍有连贯的两个顶层独立带时间戳BeanCreationException：第一条缺少内因，第二条有Caused by。:225与:253–265仅在上一链已经有具体cause才为新顶层bean切链，前一未解链可借第二条根因。需要两个相邻独立事件正反排列/上一未解计数保持，明确区分同一连续stack中包装原因与新记录；保持真正同一链正控。
+- **CS-013 P2 PARTIAL（原时长选择修复通过）**：JvmLogCompressor:501–567读取Legacy外层括号尾部时长、Modern统一尾部唯一时长，未确定标unknown；Test:215–257覆盖子阶段120ms/外层780ms、用户CPU时间1.8s/外层450ms、500/500.001ms与多时长歧义，原错误通过有限合成门槛。仍需真实成对HotSpot日志：:194–211,536–557会把正常 `[gc,start]` 的无时长开始行计入unknown事件、随后同一GC结束行另计正常；开始行不等于总时长未知的完成事件。加入同GC ID start/end、缺失结束与完成unknown的对照并分别计数；实际旧/新版冻结采集验收仍未独立执行。
+
+CS008仍PARTIAL，#1–6 CLOSED与其他旧问题限定VERIFIED不变。仅维护审计文档，未新增Issue、执行API/项目脚本、发布或批准整体Stage2。
