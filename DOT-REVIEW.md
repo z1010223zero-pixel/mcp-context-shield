@@ -345,3 +345,15 @@ CS008固定语料离线门槛仍VERIFIED、整体PARTIAL，真实同预算三臂
 - CS008固定语料离线门槛继续VERIFIED、整体PARTIAL；本次仅同步tracker，未补同预算盲测三臂、完整usage及成熟第三方Modern客户端。无本差异新增确定P1/P2，CS001–007/009–016及#1–6原限定状态保留。旧[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍2361fbd，不含本轮修复。
 
 仅维护审计文档，未运行源码/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 031 · 2027-01-02（UTC+8） — Compound UTF-8 evidence and extractor boundaries
+
+审核对象：main `bee206e2252530f23ac24c598bf419ddd4ad4485`（相对030向前4、落后0，4文件）。独立模型 GPT-6.2 Astra Ultra。[CI53185348167/job164698203842](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53185348167/job/164698203842) Temurin21，167/167（132+33+2），零失败/错误/跳过；新增EvidenceStoreAndCompoundUtf8Test 5/5、SearchAndExtractorAdversarialTest 12/12，打包成功。真实构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10固定召回、0工具错误/合成泄漏、143298→11214估算、p95 304.08ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK，LLM自检0 API；Stage2 8/8、40/40固定合成锚、112097→3629估算96.76%，不是实际语义诊断或账单。
+
+- EvidenceStore:339–347将匹配期栈耗尽纳入受控预算失败；SearchAndExtractorAdversarialTest:59–84两组有界资源耗尽、无公开部分结果、随后正常查询、非法/越界查询及隔离控制。仅固定端点负控，未证明具体哪一预算守卫先触发或任意正则/资源上限。:88–124强化两个独立整数参数、精确返回数及合成脱敏检索；CS016原限定通过，#2不重开。
+- EvidenceStoreAndCompoundUtf8Test:18–91采用合成复合故障、CRLF、非BMP字符、11档512–2048字节预算、至少一档精确边界与回读原行/前缀；物理同一行多规则命中仅计一次、两行重复计两次（Compressor:129–154）。:102–157覆盖访问顺序逐出、会话清理、配额恰好和超1字节拒绝；是核心组件组合及有限用例，非全协议/所有真实敏感信息验收。
+- JvmLogCompressor:42–47,88–89,968–1038识别新增固定JUL记录边界、模块栈帧和suppressed续行；SearchAndExtractorAdversarialTest:144–217深因果链、suppressed-only、Kotlin/Scala栈帧、重复洪泛、JUL跨记录拒归因和重试级联通过；不覆盖所有加载器、语言和日志布局。
+- **CS-017 P2 OPEN — separate stack discovery from rendering cap.** JvmLogCompressor:922–923,966–975,986–1003,1053–1066,1104–1105在前8个通用异常链内才更新部分全局标志并整体跳过其span；超出展示上限的嵌套异常会逐行再次计为独立链。:1267,1304–1309基于该计数报告遗漏。合成场景中前8个无因果的普通栈之后出现第9个含普通Caused by的栈，可能把唯一因果链报告为不存在、将1个遗漏链计成2个。原23389fa已有该残余，不是本轮新引入。应将有界span扫描/特征统计和前8个渲染解耦，合成第9个简单/嵌套/suppressed-only正负控，足够预算保留前8个，准确报告单个遗漏与全局标志，保留原行号与句柄。静态推导未执行此反例；不是证据安全泄漏/搜索预算问题。
+
+CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状态不变。旧preview仍2361fbd，资产摘要不变，不含新修复。仅更新审计文档，未执行项目/API、触发CI、修改main/Issue/release。
