@@ -245,7 +245,6 @@ public final class StdioProxyRunner {
     public int run(InputStream clientIn, OutputStream clientOut, PrintStream proxyErr) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(upstreamCommand);
         pb.redirectErrorStream(false);
-        Process upstream = pb.start();
 
         RedactionEngine redactor = new RedactionEngine();
         RedactionEngine.StreamingLineRedactor stderrRedactor = redactor.newStreamingLineRedactor();
@@ -260,6 +259,7 @@ public final class StdioProxyRunner {
                 config, redactor, store, compressor, stats, sessionId, upstreamId
         );
 
+        Process upstream = pb.start();
         BufferedWriter clientWriter = new BufferedWriter(new OutputStreamWriter(clientOut, StandardCharsets.UTF_8));
         BufferedWriter upstreamWriter = new BufferedWriter(new OutputStreamWriter(upstream.getOutputStream(), StandardCharsets.UTF_8));
         Object clientWriteLock = new Object();
