@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "jvm-diag-shielded": {
+      "command": "java",
+      "args": [
+        "-jar",
+        "/path/to/mcp-context-shield-0.1.0-preview.jar",
+        "--config",
+        "/path/to/shield.example.yaml",
+        "--",
+        "<your-upstream-mcp-command>",
+        "<arg1>"
+      ]
+    }
+  }
+}
