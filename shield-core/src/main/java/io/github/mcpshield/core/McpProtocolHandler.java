@@ -972,8 +972,11 @@ public final class McpProtocolHandler {
         // Above threshold: store ALREADY-REDACTED text (rejecting oversized without evicting existing entries)
         EvidenceStore.StoreResult storeResult = store.storeRedacted(sessionId, upstreamId, toolName, scrubbedText);
         String handleId = storeResult.status() == EvidenceStore.Status.OK ? storeResult.handleId() : null;
+        int effectiveSummaryBudget = scrubbedBytes >= 2048
+                ? Math.min(config.maxSummaryBytes(), scrubbedBytes - 1)
+                : config.maxSummaryBytes();
         JvmLogCompressor.CompressionOutput compressed = compressor.compress(
-                scrubbedText, handleId, totalRedactions, readChunkToolName, searchToolName
+                scrubbedText, handleId, totalRedactions, readChunkToolName, searchToolName, effectiveSummaryBudget
         );
         String summary = compressed.summaryText();
         textItem.set("text", TextNode.valueOf(summary));

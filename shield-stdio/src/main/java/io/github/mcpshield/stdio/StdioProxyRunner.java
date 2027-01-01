@@ -254,7 +254,7 @@ public final class StdioProxyRunner {
                 config.cacheTtlSeconds(), config.cacheMaxBytes(), java.time.Clock.systemUTC(),
                 EvidenceStore.DEFAULT_MAX_QUERY_LENGTH, searchStepBudget, searchTimeoutMs
         );
-        JvmLogCompressor compressor = new JvmLogCompressor(config.businessPackagePrefixes());
+        JvmLogCompressor compressor = new JvmLogCompressor(config.businessPackagePrefixes(), config.maxSummaryBytes());
         StatsLogger stats = new StatsLogger(config.resolveStatsPath());
         McpProtocolHandler handler = new McpProtocolHandler(
                 config, redactor, store, compressor, stats, sessionId, upstreamId

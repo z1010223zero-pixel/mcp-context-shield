@@ -2,6 +2,7 @@ package io.github.mcpshield.core;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -86,5 +87,173 @@ class JvmLogCompressorTest {
                 "RuntimeException: outer\n at com.erp.App.main(App.java:1)\nCaused by:")) {
             assertTrue(summarize(input).insufficientEvidence(), input);
         }
+    }
+
+    // --- CS-011: Bounded UTF-8 summary, deterministic dedup/counting, omission notices, uncached safety ---
+
+    @Test
+    void cs011DenseRepeatedFaultsAreDeduplicatedCountedAndStrictlyBounded() {
+        String input = "java.lang.OutOfMemoryError: Java heap space\n".repeat(400)
+                + "BeanCreationException: Error creating bean 'orders'\n".repeat(300)
+                + "Caused by: java.sql.SQLTimeoutException: pool exhausted\n".repeat(300);
+        int rawBytes = input.getBytes(StandardCharsets.UTF_8).length;
+
+        JvmLogCompressor bounded = new JvmLogCompressor(List.of("com.erp."), 4096);
+        var out1 = bounded.compress(input, "h_dense", 0, "shield_read_chunk", "shield_search_output");
+        var out2 = bounded.compress(input, "h_dense", 0, "shield_read_chunk", "shield_search_output");
+
+        assertEquals(out1, out2, "Repeated compression must be deterministic");
+        int outBytes = out1.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(outBytes <= 4096, "Summary UTF-8 bytes must stay within budget, got " + outBytes);
+        assertTrue(outBytes < rawBytes / 10, "Dense duplicates must compress heavily, got " + outBytes + " vs " + rawBytes);
+        assertTrue(out1.summaryText().contains("L1: java.lang.OutOfMemoryError: Java heap space [repeated x400, last L400]"));
+        assertTrue(out1.summaryText().contains("L401: BeanCreationException: Error creating bean 'orders' [repeated x300, last L700]"));
+        assertTrue(out1.summaryText().contains("L701: Caused by: java.sql.SQLTimeoutException: pool exhausted [repeated x300, last L1000]"));
+    }
+
+    @Test
+    void cs011UniqueLongLinesAndMultibyteUtf8StayWithinBudgetAndReportOmissions() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 60; i++) {
+            sb.append("java.lang.OutOfMemoryError: unique-oom-").append(i).append(' ')
+                    .append("日志片段").append("z".repeat(1200)).append('\n');
+        }
+        String input = sb.toString();
+        int rawBytes = input.getBytes(StandardCharsets.UTF_8).length;
+
+        JvmLogCompressor bounded = new JvmLogCompressor(List.of("com.erp."), 2048);
+        var out = bounded.compress(input, "h_long", 0, "shield_read_chunk", "shield_search_output");
+        int outBytes = out.summaryText().getBytes(StandardCharsets.UTF_8).length;
+
+        assertTrue(outBytes <= 2048, "Summary UTF-8 bytes must not exceed 2048, got " + outBytes);
+        assertTrue(outBytes < rawBytes, "Summary must be strictly smaller than raw input");
+        assertTrue(out.summaryText().contains("L1: java.lang.OutOfMemoryError: unique-oom-1"));
+        assertTrue(out.summaryText().contains("[truncated +"), "Oversized single line must indicate truncation");
+        assertTrue(out.summaryText().contains("omitted"), "Omitted anchor groups must be explicitly reported");
+    }
+
+    @Test
+    void cs011UncachedTightBudgetNeverClaimsReadableHandle() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 40; i++) {
+            sb.append("java.lang.OutOfMemoryError: uncached-oom-").append(i).append(' ')
+                    .append("x".repeat(600)).append('\n');
+        }
+        JvmLogCompressor tight = new JvmLogCompressor(List.of("com.erp."), 640);
+        var out = tight.compress(sb.toString(), null, 0, "shield_read_chunk", "shield_search_output");
+
+        int outBytes = out.summaryText().getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(outBytes <= 640, "Tight uncached summary must respect UTF-8 budget, got " + outBytes);
+        assertTrue(out.summaryText().contains("handle_id: NONE (OVER_CAPACITY)"));
+        assertFalse(out.summaryText().contains("Verify Evidence On Demand"));
+        assertFalse(out.summaryText().contains("shield_read_chunk"));
+        assertFalse(out.summaryText().contains("shield_search_output"));
+    }
+
+    // --- CS-012: Conservative startup attribution across event boundaries & real vs prose truncation ---
+
+    @Test
+    void cs012CrossEventForwardOrderDoesNotBorrowLaterUnrelatedCauseForStartupFailure() {
+        String input = """
+                2026-06-01 10:00:00.100 ERROR [main] o.s.b.SpringApplication - Application run failed
+                org.springframework.beans.factory.BeanCreationException: Error creating bean 'inventoryService'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                2026-06-01 10:01:00.200 WARN [health-check] com.erp.HealthProbe - background probe timed out
+                java.lang.RuntimeException: probe failed
+                    at com.erp.HealthProbe.ping(HealthProbe.java:42)
+                Caused by: java.sql.SQLTimeoutException: read timed out
+                """;
+        var result = summarize(input);
+        assertTrue(result.insufficientEvidence(),
+                "Later unrelated Caused by must NOT resolve an earlier incomplete startup failure");
+        assertTrue(result.summaryText().contains("INSUFFICIENT_EVIDENCE_WARNING"));
+    }
+
+    @Test
+    void cs012CrossEventReverseOrderDoesNotOverwriteEarlierValidStartupRootCause() {
+        String input = """
+                2026-06-01 10:00:00.100 ERROR [main] o.s.b.SpringApplication - Application run failed
+                org.springframework.beans.factory.BeanCreationException: Error creating bean 'dataSource'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                Caused by: java.sql.SQLTimeoutException: connection refused
+                2026-06-01 10:02:00.500 WARN [http-nio-8080-exec-1] com.erp.ApiController - fallback handler failed
+                java.lang.IllegalStateException: dynamic lookup failed
+                    at com.erp.ApiController.resolve(ApiController.java:88)
+                Caused by: org.springframework.beans.factory.BeanCreationException: dynamic prototype bean
+                """;
+        var result = summarize(input);
+        assertFalse(result.insufficientEvidence(),
+                "Later unrelated wrapper Caused by must NOT overwrite an earlier valid startup root cause");
+        assertFalse(result.summaryText().contains("INSUFFICIENT_EVIDENCE_WARNING"));
+    }
+
+    @Test
+    void cs012DistinguishesExceptionMessageTruncatedWordFromRealLogTruncation() {
+        String proseTruncated = """
+                2026-06-01 10:00:00.100 ERROR [main] o.s.b.SpringApplication - Application run failed
+                org.springframework.beans.factory.BeanCreationException: Error creating bean 'auditMigrator'
+                    at org.springframework.beans.factory.support.AbstractBeanFactory.doGetBean(AbstractBeanFactory.java:335)
+                Caused by: java.sql.SQLException: Data truncated for column 'note' at row 1
+                """;
+        var proseResult = summarize(proseTruncated);
+        assertFalse(proseResult.insufficientEvidence(),
+                "Word 'truncated' inside exception message must not be treated as log truncation");
+
+        String realTruncated = """
+                2026-06-01 10:00:00.100 ERROR [main] o.s.b.SpringApplication - Application run failed
+                org.springframework.beans.factory.BeanCreationException: Error creating bean 'auditMigrator'
+                Caused by: java.sql.SQLTimeoutException: pool exhausted
+                [output truncated]
+                """;
+        var realResult = summarize(realTruncated);
+        assertTrue(realResult.insufficientEvidence(),
+                "Explicit [output truncated] marker must flag insufficientEvidence");
+    }
+
+    // --- CS-013: Format-aware GC duration attribution & unknown marking ---
+
+    @Test
+    void cs013LegacyNestedSubphaseDurationsDoNotMaskOuterTotalPauseOrFabricateSpikes() {
+        String input = """
+                2026-06-01T10:00:01.100+0000: 12.345: [Full GC (System.gc()) [CMS: 1000K->900K(2000K), 0.1200000 secs] 1500K->900K(3000K), [Metaspace: 100K->100K(1000K)], 0.7800000 secs] [Times: user=0.80 sys=0.02, real=0.78 secs]
+                2026-06-01T10:00:02.200+0000: 13.456: [GC (Allocation Failure) [PSYoungGen: 524288K->65536K(611840K)] 1048576K->620000K(2097152K), 0.4500000 secs] [Times: user=1.80 sys=0.05, real=0.45 secs]
+                [2026-06-01T10:00:03.300+0000][info][gc] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 512M->128M(1024M) 500ms
+                [2026-06-01T10:00:04.400+0000][info][gc] GC(11) Pause Young (Normal) (G1 Evacuation Pause) 512M->128M(1024M) 500.001ms
+                [2026-06-01T10:00:05.500+0000][info][gc] GC(12) Pause Full (G1 Compaction Pause) 900M->400M(1024M) 1.250s
+                """;
+        var result = summarize(input);
+        String summary = result.summaryText();
+
+        assertTrue(summary.contains("longest 3 of 3"), "Expected exactly 3 spikes (780ms, 500.001ms, 1250ms):\n" + summary);
+        assertTrue(summary.contains("legacy-outer=1"));
+        assertTrue(summary.contains("unified-tail=2"));
+        assertTrue(summary.contains("L1: 2026-06-01T10:00:01.100+0000: 12.345: [Full GC (System.gc())"),
+                "Nested 0.120s CMS subphase must not hide 0.780s outer Full GC pause");
+        assertFalse(summary.contains("L2: "), "0.450s outer pause with user=1.80s must NOT be treated as a >500ms spike");
+        assertFalse(summary.contains("L3: "), "Exact 500ms boundary must NOT be treated as >500ms");
+        assertTrue(summary.contains("L4: [2026-06-01T10:00:04.400+0000][info][gc] GC(11) Pause Young"));
+        assertTrue(summary.contains("L5: [2026-06-01T10:00:05.500+0000][info][gc] GC(12) Pause Full"));
+    }
+
+    @Test
+    void cs013IndeterminateGcFormatsAreMarkedUnknownInsteadOfGuessingSubphase() {
+        String input = """
+                12.345: [Full GC (System.gc()) [CMS: 1000K->900K(2000K), 0.6200000 secs]
+                [info][gc] GC(99) Pause Young subphase 120ms total 650ms
+                """;
+        var p1 = JvmLogCompressor.parseGcPause("12.345: [Full GC (System.gc()) [CMS: 1000K->900K(2000K), 0.6200000 secs]");
+        assertTrue(p1.matchedEvent());
+        assertEquals("unknown", p1.sourceFormat());
+        assertTrue(p1.ms() < 0);
+
+        var p2 = JvmLogCompressor.parseGcPause("[info][gc] GC(99) Pause Young subphase 120ms total 650ms");
+        assertTrue(p2.matchedEvent());
+        assertEquals("unknown", p2.sourceFormat());
+        assertTrue(p2.ms() < 0);
+
+        var result = summarize(input);
+        assertTrue(result.summaryText().contains("unknown_duration_gc_events=2"));
+        assertTrue(result.summaryText().contains("duration=unknown, count=2"));
+        assertFalse(result.summaryText().contains("## GC Pause Spikes"));
     }
 }

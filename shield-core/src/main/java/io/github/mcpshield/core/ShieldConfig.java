@@ -16,7 +16,7 @@ import java.util.Set;
 
 /**
  * Immutable configuration for MCP Context Shield v0.1.
- * Explicitly separates execution policy from compression policy.
+ * Explicitly separates execution policy from compression policy and bounds summary output size.
  */
 public record ShieldConfig(
         boolean strictMode,
@@ -29,8 +29,36 @@ public record ShieldConfig(
         long cacheTtlSeconds,
         long cacheMaxBytes,
         List<String> businessPackagePrefixes,
-        String statsLogPath
+        String statsLogPath,
+        int maxSummaryBytes
 ) {
+    public static final int DEFAULT_MAX_SUMMARY_BYTES = JvmLogCompressor.DEFAULT_MAX_SUMMARY_BYTES;
+
+    public ShieldConfig {
+        maxSummaryBytes = Math.max(JvmLogCompressor.MIN_SUMMARY_BYTES, maxSummaryBytes);
+    }
+
+    public ShieldConfig(
+            boolean strictMode,
+            boolean failClosedOnUnsupportedContent,
+            int thresholdBytes,
+            Set<String> executeAllowlist,
+            Set<String> executeDenylist,
+            Set<String> compressAllowlist,
+            String virtualToolPrefix,
+            long cacheTtlSeconds,
+            long cacheMaxBytes,
+            List<String> businessPackagePrefixes,
+            String statsLogPath
+    ) {
+        this(
+                strictMode, failClosedOnUnsupportedContent, thresholdBytes,
+                executeAllowlist, executeDenylist, compressAllowlist,
+                virtualToolPrefix, cacheTtlSeconds, cacheMaxBytes,
+                businessPackagePrefixes, statsLogPath, DEFAULT_MAX_SUMMARY_BYTES
+        );
+    }
+
     public static ShieldConfig defaults() {
         return new ShieldConfig(
                 true,
@@ -43,7 +71,8 @@ public record ShieldConfig(
                 900L,
                 16L * 1024 * 1024,
                 List.of("com.erp.", "com.company.", "io.github."),
-                null
+                null,
+                DEFAULT_MAX_SUMMARY_BYTES
         );
     }
 
@@ -108,10 +137,11 @@ public record ShieldConfig(
             long maxBytes = longVal(map, "cacheMaxBytes", d.cacheMaxBytes());
             List<String> bizPrefixes = listVal(map, "businessPackagePrefixes", d.businessPackagePrefixes());
             String statsPath = strVal(map, "statsLogPath", d.statsLogPath());
+            int maxSummaryBytes = intVal(map, "maxSummaryBytes", d.maxSummaryBytes());
             return new ShieldConfig(
                     strictMode, failClosed, thresholdBytes,
                     execAllow, execDeny, compAllow,
-                    prefix, ttl, maxBytes, bizPrefixes, statsPath
+                    prefix, ttl, maxBytes, bizPrefixes, statsPath, maxSummaryBytes
             );
         }
     }

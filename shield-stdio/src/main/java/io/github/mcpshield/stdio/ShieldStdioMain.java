@@ -67,7 +67,7 @@ public final class ShieldStdioMain {
                     cfg.strictMode(), cfg.failClosedOnUnsupportedContent(), cfg.thresholdBytes(),
                     cfg.executeAllowlist(), cfg.executeDenylist(), cfg.compressAllowlist(),
                     cfg.virtualToolPrefix(), cfg.cacheTtlSeconds(), cfg.cacheMaxBytes(),
-                    cfg.businessPackagePrefixes(), statsOverride
+                    cfg.businessPackagePrefixes(), statsOverride, cfg.maxSummaryBytes()
             );
         }
 
