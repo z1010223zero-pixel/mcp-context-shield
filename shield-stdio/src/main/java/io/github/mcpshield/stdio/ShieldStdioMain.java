@@ -1,9 +1,9 @@
 package io.github.mcpshield.stdio;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.mcpshield.core.ShieldConfig;
+import io.github.mcpshield.core.StatsLogger;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,7 +61,14 @@ public final class ShieldStdioMain {
             System.exit(2);
         }
 
-        ShieldConfig cfg = configPath != null ? ShieldConfig.loadYaml(configPath) : ShieldConfig.defaults();
+        ShieldConfig cfg;
+        try {
+            cfg = configPath != null ? ShieldConfig.loadYaml(configPath) : ShieldConfig.defaults();
+        } catch (IOException e) {
+            System.err.println("Cannot load configuration: " + e.getMessage());
+            System.exit(2);
+            return;
+        }
         if (statsOverride != null) {
             cfg = new ShieldConfig(
                     cfg.strictMode(), cfg.failClosedOnUnsupportedContent(), cfg.thresholdBytes(),
@@ -80,33 +87,15 @@ public final class ShieldStdioMain {
         if (statsPath == null || !Files.exists(statsPath)) {
             return "No stats file found at: " + statsPath + System.lineSeparator();
         }
-        ObjectMapper mapper = new ObjectMapper();
-        long calls = 0, compressed = 0, denied = 0, redactions = 0;
-        long rawTok = 0, outTok = 0;
-        for (String line : Files.readAllLines(statsPath)) {
-            if (line.isBlank()) {
-                continue;
-            }
-            JsonNode n = mapper.readTree(line);
-            calls++;
-            String action = n.path("action").asText("");
-            if (action.startsWith("COMPRESSED")) {
-                compressed++;
-            } else if (action.contains("DENIED") || action.contains("REJECT")) {
-                denied++;
-            }
-            redactions += n.path("redactions").asLong(0);
-            rawTok += n.path("estRawTokens").asLong(0);
-            outTok += n.path("estOutTokens").asLong(0);
-        }
+        StatsLogger.Totals totals = StatsLogger.aggregate(statsPath);
         return String.join(System.lineSeparator(),
                 "=== MCP Context Shield Stats ===",
-                "Events recorded : " + calls,
-                "Compressed calls: " + compressed,
-                "Policy rejects  : " + denied,
-                "Redactions      : " + redactions,
-                "Est. raw tokens : " + rawTok,
-                "Est. out tokens : " + outTok
+                "Events recorded : " + totals.calls(),
+                "Compressed calls: " + totals.compressed(),
+                "Policy rejects  : " + totals.denied(),
+                "Redactions      : " + totals.redactions(),
+                "Est. raw tokens : " + totals.rawTok(),
+                "Est. out tokens : " + totals.outTok()
         ) + System.lineSeparator();
     }
 

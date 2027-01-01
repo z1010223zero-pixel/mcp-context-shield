@@ -235,7 +235,7 @@ public final class StdioProxyRunner {
         this.graceShutdownMs = Math.max(50L, graceShutdownMs);
         this.forceShutdownMs = Math.max(50L, forceShutdownMs);
         this.maxFrameChars = Math.max(64, maxFrameChars);
-        this.maxStderrLineChars = Math.max(64, maxStderrLineChars);
+        this.maxStderrLineChars = ShieldConfig.normalizeStderrLineChars(maxStderrLineChars);
         this.searchStepBudget = Math.max(256L, searchStepBudget);
         this.searchTimeoutMs = Math.max(10L, searchTimeoutMs);
         this.maxConcurrentVirtualTools = Math.max(1, maxConcurrentVirtualTools);
