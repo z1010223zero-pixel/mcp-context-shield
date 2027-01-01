@@ -158,6 +158,96 @@ class JvmLogCompressorTest {
     }
 
     @Test
+    void monitorOwnersAndRepeatedBusinessFramesKeepTheirOwnAnchors() {
+        String input = """
+                Found 2 Java-level deadlocks:
+                "first":
+                    waiting to lock monitor 0x01 (object 0x11),
+                    which is held by "second"
+                "second":
+                    waiting to lock monitor 0x02 (object 0x22),
+                    which is held by "first"
+                "first":
+                    at com.erp.Lock.take(Lock.java:7)
+                "second":
+                    at com.erp.Lock.take(Lock.java:7)
+                """;
+        var result = summarize(input);
+        assertTrue(result.hasBusinessStack());
+        assertTrue(result.hasLockContention());
+        assertFalse(result.insufficientEvidence());
+        String[] lines = input.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            assertTrue(result.summaryText().contains("L" + (i + 1) + ": " + lines[i]));
+        }
+    }
+
+    @Test
+    void blockedThreadWithoutDeadlockBannerKeepsTopFrameAndLocks() {
+        var result = summarize("""
+                "worker" #1
+                    java.lang.Thread.State: BLOCKED (on object monitor)
+                    at java.lang.Object.wait(Native Method)
+                    at com.erp.Lock.take(Lock.java:7)
+                    - waiting to lock <0x12>
+                    - locked <0x21>
+                """);
+        assertTrue(result.summaryText().contains("L1: \"worker\" #1"));
+        assertTrue(result.summaryText().contains("L4:     at com.erp.Lock.take"));
+        assertTrue(result.summaryText().contains("L5:     - waiting to lock <0x12>"));
+        assertTrue(result.summaryText().contains("L6:     - locked <0x21>"));
+        assertFalse(result.insufficientEvidence());
+    }
+
+    @Test
+    void queryAndAuthCannotCreateSignalsOrReachStoredLines() throws Exception {
+        checkEvidence("""
+                GET https://ledger.internal/pay?token=xy&customer=FakeMetaspace
+                Authorization: Bearer DUMMY_OutOfMemoryError
+                HTTP/1.1 503 Service Unavailable
+                Caused by: java.net.SocketTimeoutException: read timed out
+                """, List.of("L1: GET https://ledger.internal/pay?[REDACTED:QUERY]",
+                "L3: HTTP/1.1 503 Service Unavailable",
+                "L4: Caused by: java.net.SocketTimeoutException: read timed out"),
+                "token=xy", "FakeMetaspace", "DUMMY_OutOfMemoryError");
+    }
+
+    @Test
+    void relativeQueryAndShortAuthorizationAreMaskedBeforeIndexing() {
+        var redacted = new RedactionEngine().redactLogText(
+                "GET /v1/pay?account=a&sig=xy HTTP/1.1\nProxy-Authorization: ab\nHTTP 504");
+        assertEquals("GET /v1/pay?[REDACTED:QUERY] HTTP/1.1\nProxy-Authorization: [REDACTED:HTTP_SECRET_HEADER]\nHTTP 504",
+                redacted.redactedText());
+    }
+
+    @Test
+    void denseRetriesKeepLateNestedCauseAndStayBounded() {
+        String input = "HTTP 502 Bad Gateway\n".repeat(500)
+                + "java.util.concurrent.TimeoutException: deadline\n"
+                + "Caused by: org.apache.http.conn.ConnectTimeoutException: connect\n"
+                + "Caused by: java.net.ConnectException: refused\n";
+        var result = summarize(input);
+        assertEquals(result, summarize(input));
+        assertTrue(result.hasCausedByChain());
+        assertFalse(result.insufficientEvidence());
+        assertTrue(result.summaryText().contains("L503: Caused by: java.net.ConnectException: refused"));
+        assertTrue(result.summaryText().length() < 2000);
+    }
+
+    @Test
+    void partialCyclesAndIsolatedGatewaySymptomsWarn() {
+        for (String input : List.of("HTTP/2 504", "java.util.concurrent.TimeoutException",
+                "Found one Java-level deadlock:\n\"first\" BLOCKED\n - waiting to lock <0x01>",
+                "Found one Java-level deadlock:\n\"a\":\n - waiting to lock <1>\n"
+                        + "\"a\":\n - waiting to lock <2>",
+                "Found one Java-level deadlock:\n\"a\":\n - waiting to lock <1>\nFound 1 deadlock.\n"
+                        + "\"b\" BLOCKED\n - waiting to lock <2>",
+                "HTTP 502\nCaused by: java.net.SocketTimeoutException: read\n[truncated]")) {
+            assertTrue(summarize(input).summaryText().contains("INSUFFICIENT_EVIDENCE_WARNING"));
+        }
+    }
+
+    @Test
     void wrappersAndCutOffStacksStillWarn() {
         for (String input : List.of(
                 "APPLICATION FAILED TO START\nAction: check logs",

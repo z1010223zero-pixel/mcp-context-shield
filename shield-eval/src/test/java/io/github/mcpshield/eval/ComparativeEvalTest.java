@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -71,7 +72,8 @@ class ComparativeEvalTest {
                         || content.contains("Full GC")
                         || content.contains("Pause Full")
                         || content.contains("timed out after")
-                        || content.contains("deadlock"))) {
+                        || content.contains("deadlock")
+                        || content.matches(".*HTTP(?:/[0-9.]+)? 50[234]\\b.*"))) {
                     primarySignalAnchor = lineNo;
                 }
                 if (content.contains("Caused by:")) {
@@ -118,6 +120,9 @@ class ComparativeEvalTest {
                 "Case", "RawTok", "HeadTailTok", "HT Recall", "ShieldTok*", "BlindRecall", "Secrets0");
         System.out.println("-".repeat(124));
 
+        int rawTotal = 0;
+        int shieldTotal = 0;
+        int evidenceLines = 0;
         for (FaultFixtures.FaultCase fc : cases) {
             int rawTokens = StatsLogger.estimateTokens(fc.rawLog());
 
@@ -129,7 +134,7 @@ class ComparativeEvalTest {
                     : fc.requiredEvidenceSubstrings().stream().allMatch(htSummary::contains);
 
             // Shield v0.1: redact FIRST -> store -> JVM compress -> BLIND chunk verification from summary ONLY
-            RedactionEngine.RedactionResult red = redactor.redactText(fc.rawLog());
+            RedactionEngine.RedactionResult red = redactor.redactLogText(fc.rawLog());
             EvidenceStore.StoreResult stored = store.storeRedacted("eval_sess", "eval_up", "fetch_log", red.redactedText());
             assertEquals(EvidenceStore.Status.OK, stored.status(), "Store failed for " + fc.id());
             String handle = stored.handleId();
@@ -170,7 +175,10 @@ class ComparativeEvalTest {
             assertTrue(shRecalled, "Shield failed to recall required evidence for " + fc.id());
             assertTrue(exactLinePreserved, "Blind chunks " + blindAnchors + " missed expected L" + fc.expectedRootCauseLine() + " for " + fc.id());
             assertTrue(zeroSecretLeak, "Secret leaked in " + fc.id());
+            rawTotal += rawTokens;
+            shieldTotal += shTotalTokens;
             if (stage2) {
+                System.out.printf(Locale.ROOT, "%s reduction %.2f%%%n", fc.id(), 100.0 * (rawTokens - shTotalTokens) / rawTokens);
                 assertTrue(shTotalTokens * 10 <= rawTokens, "Expected >=90% savings including verification");
                 assertEquals(fc.isNegativeControl(), shSummary.contains("INSUFFICIENT_EVIDENCE_WARNING"));
                 String[] original = fc.rawLog().split("\n", -1);
@@ -178,15 +186,20 @@ class ComparativeEvalTest {
                 assertEquals(original.length, scrubbed.length);
                 // Score only AFTER blind reads. Require the full line, not just its number.
                 for (int i = 0; i < original.length; i++) {
-                    if (fc.requiredEvidenceSubstrings().contains(original[i]) || i + 1 == fc.expectedRootCauseLine()) {
+                    if (fc.requiredEvidenceSubstrings().contains(original[i]) || original[i].contains("https://")
+                            || i + 1 == fc.expectedRootCauseLine()) {
+                        evidenceLines++;
                         String anchor = "L" + (i + 1) + ": " + scrubbed[i];
                         assertTrue(shSummary.lines().anyMatch(anchor::equals), "Missing summary L" + (i + 1));
                         assertTrue(verifiedText.lines().anyMatch(anchor::equals), "Missing blind chunk L" + (i + 1));
                     }
                 }
                 if (!fc.injectedSecrets().isEmpty()) {
-                    assertTrue(shSummary.contains("Invalid datasource password=[REDACTED"));
-                    assertTrue(verifiedText.contains("Invalid datasource password=[REDACTED"));
+                    String masked = fc.id().equals("case17_secret_endpoint")
+                            ? "GET https://api.internal/orders?[REDACTED:QUERY]"
+                            : "Invalid datasource password=[REDACTED";
+                    assertTrue(shSummary.contains(masked));
+                    assertTrue(verifiedText.contains(masked));
                     for (String secret : fc.injectedSecrets()) {
                         assertTrue(fc.rawLog().contains(secret));
                         var search = store.search("eval_sess", "eval_up", handle, secret, false, 0, 1);
@@ -200,6 +213,12 @@ class ComparativeEvalTest {
             } else {
                 assertFalse(comp.insufficientEvidence(), "Positive case must not flag insufficientEvidence");
             }
+        }
+        if (stage2) {
+            System.out.printf(Locale.ROOT, "Stage 2: %d -> %d estimated tokens (%.2f%% reduction), "
+                            + "%d/%d exact summary and blind chunk anchors (100%%), %d/%d cases (100%% evidence)%n",
+                    rawTotal, shieldTotal, 100.0 * (rawTotal - shieldTotal) / rawTotal,
+                    evidenceLines, evidenceLines, cases.size(), cases.size());
         }
         System.out.println("*ShieldTok includes BOTH compressed summary AND all blind 12-line read_chunk verification calls.");
     }

@@ -950,7 +950,7 @@ public final class McpProtocolHandler {
         int rawBytes = originalText.getBytes(StandardCharsets.UTF_8).length;
 
         // STRICT ORDER: Redact FIRST before threshold check (in strictMode) and BEFORE caching/indexing
-        RedactionEngine.RedactionResult redacted = redactor.redactText(originalText);
+        RedactionEngine.RedactionResult redacted = redactor.redactLogText(originalText);
         String scrubbedText = redacted.redactedText();
         int totalRedactions = metaRedactions + redacted.redactionCount();
         int scrubbedBytes = scrubbedText.getBytes(StandardCharsets.UTF_8).length;

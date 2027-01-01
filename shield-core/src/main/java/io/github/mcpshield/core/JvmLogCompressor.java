@@ -1,6 +1,7 @@
 package io.github.mcpshield.core;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
@@ -84,6 +85,18 @@ public final class JvmLogCompressor {
     private static final Pattern STACK_FRAME = Pattern.compile("^\\s*at\\s+([\\w.$]+)\\(([^)]*)\\)");
     private static final Pattern THREAD_STATE = Pattern.compile("java\\.lang\\.Thread\\.State:\\s*([A-Z_]+)");
     private static final Pattern LOCK_LINE = Pattern.compile("^\\s*-\\s*(waiting to lock|locked|parking to wait for)\\s+<([^>]+)>\\s*(.*)$");
+    private static final Pattern DEADLOCK = Pattern.compile("Found (?:one|[1-9]\\d*) Java-level deadlocks?:");
+    private static final Pattern THREAD_HEADER = Pattern.compile("^\\s*\"[^\"]+\"(?:\\s|:|$)");
+    private static final Pattern MONITOR_WAIT = Pattern.compile(
+            "^\\s*(?:-\\s*)?waiting to lock (?:<[^>]+>|monitor\\s+\\S+)");
+    private static final Pattern DOWNSTREAM = Pattern.compile(
+            "\\b(?:SocketTimeoutException|ConnectTimeoutException|TimeoutException|HttpServerErrorException)\\b"
+                    + "|(?i:\\b(?:HTTP(?:/\\d(?:\\.\\d)?)?|status(?:Code)?)\\s*[:=]?\\s*50[234]\\b"
+                    + "|\\b50[234]\\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout)\\b)");
+    private static final Pattern ENDPOINT = Pattern.compile(
+            "(?i)\\b(?:https?://|(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+/"
+                    + "|(?:host|method|path|upstream|rpc)\\s*[:=])");
+
     private static final Pattern JVM_SIGNAL = Pattern.compile(
             "(?i)(OutOfMemoryError|StackOverflowError|Full GC|Pause Full|Found one Java-level deadlock|" +
             "SocketTimeoutException|RejectedExecutionException|queue full|VisibleBufferInputStream|" +
@@ -489,6 +502,162 @@ public final class JvmLogCompressor {
         }
     }
 
+    // Select independently of generic stack folding and signal limits. Keep both ends
+    // of dense sections so the final nested cause survives a retry storm.
+    private static final class Section {
+        final BitSet lines = new BitSet();
+        String render(String title, String[] source, int budget) {
+            if (lines.isEmpty()) return "";
+            String header = "\n## " + title + "\n";
+            int used = utf8Length(header);
+            if (used >= budget) return "";
+
+            int count = lines.cardinality();
+            List<String> entries = new ArrayList<>();
+            int position = 0;
+            for (int i = lines.nextSetBit(0); i >= 0; i = lines.nextSetBit(i + 1)) {
+                if (++position > MAX_ANCHOR_ENTRIES / 2 && position <= count - MAX_ANCHOR_ENTRIES / 2) {
+                    continue;
+                }
+                String entry = "L" + (i + 1) + ": " + trimUtf8(source[i], MAX_ANCHOR_LINE_BYTES) + "\n";
+                entries.add(entry);
+                used += utf8Length(entry);
+            }
+
+            // Drop middle entries first, retaining the original order and the late cause.
+            String notice = "... [omitted evidence]\n";
+            int noticeBytes = utf8Length(notice);
+            while (!entries.isEmpty() && used + (entries.size() < count ? noticeBytes : 0) > budget) {
+                used -= utf8Length(entries.remove(entries.size() / 2));
+            }
+            if (entries.size() < count) {
+                if (used + noticeBytes > budget) return "";
+                entries.add((entries.size() + 1) / 2, notice);
+            }
+            return header + String.join("", entries);
+        }
+    }
+
+    private final class DumpEvidence {
+        final Section blocked = new Section();
+        final Section cycle = new Section();
+        boolean business;
+        boolean contention;
+        boolean incomplete;
+
+        DumpEvidence(String[] lines) {
+            int header = -1;
+            int frame = -1;
+            boolean relevant = false;
+            boolean inCycle = false;
+            Set<String> waiters = new LinkedHashSet<>();
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                if (DEADLOCK.matcher(line).find()) {
+                    incomplete |= inCycle && waiters.size() < 2;
+                    waiters.clear();
+                    inCycle = true;
+                    cycle.lines.set(i);
+                    header = -1;
+                    continue;
+                }
+
+                boolean newThread = THREAD_HEADER.matcher(line).find();
+                boolean wait = MONITOR_WAIT.matcher(line).find();
+                boolean detail = wait || line.stripLeading().startsWith("- locked <")
+                        || line.contains("Thread.State: BLOCKED")
+                        || (inCycle && line.contains("which is held by"));
+                Matcher stack = STACK_FRAME.matcher(line);
+                boolean stackFrame = stack.find();
+                if (newThread) {
+                    header = i;
+                    frame = -1;
+                    relevant = inCycle || line.contains("BLOCKED");
+                } else if (header >= 0 && stackFrame && frame < 0 && isBusinessFrame(stack.group(1))) {
+                    frame = i;
+                } else if (!detail && !stackFrame && !line.isBlank() && !line.startsWith(" ")
+                        && !line.startsWith("\t") && !line.startsWith("=")
+                        && !line.startsWith("Java stack information")) {
+                    // Do not associate subsequent log records with the last participant.
+                    incomplete |= inCycle && waiters.size() < 2;
+                    inCycle = false;
+                    header = -1;
+                    continue;
+                }
+
+                BitSet selected = inCycle ? cycle.lines : blocked.lines;
+                if (wait) {
+                    contention = true;
+                    if (inCycle && header >= 0 && waiters.size() < 2) {
+                        String name = lines[header].stripLeading();
+                        waiters.add(name.substring(1, name.indexOf('"', 1)));
+                    }
+                }
+                if (detail) {
+                    relevant = true;
+                    selected.set(i);
+                }
+                if (relevant && header >= 0) {
+                    selected.set(header);
+                    if (frame >= 0) {
+                        business = true;
+                        selected.set(frame);
+                    }
+                }
+            }
+            incomplete |= inCycle && waiters.size() < 2;
+        }
+    }
+
+    private final class DownstreamEvidence {
+        final Section chain = new Section();
+        boolean cause;
+        boolean business;
+        boolean concrete;
+
+        DownstreamEvidence(String[] lines) {
+            final int context = 6;
+            int lastSignal = -context - 1;
+            var endpoints = new ArrayDeque<Integer>();
+            boolean inStack = false;
+            boolean keptFrame = false;
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                boolean signal = DOWNSTREAM.matcher(line).find();
+                boolean endpoint = ENDPOINT.matcher(line).find();
+                while (!endpoints.isEmpty() && i - endpoints.getFirst() > context) {
+                    endpoints.removeFirst();
+                }
+                if (endpoint) endpoints.addLast(i);
+                if (signal) {
+                    lastSignal = i;
+                    endpoints.forEach(chain.lines::set);
+                }
+                boolean nested = CAUSED_BY.matcher(line).find();
+                if (signal || (nested && (inStack || i - lastSignal <= context))) {
+                    chain.lines.set(i);
+                    cause |= nested;
+                    if (nested) concrete = CONCRETE_CAUSE.matcher(line).find();
+                    keptFrame = false;
+                    inStack = true;
+                } else if (endpoint && i - lastSignal <= context) {
+                    chain.lines.set(i);
+                } else if (inStack) {
+                    Matcher stack = STACK_FRAME.matcher(line);
+                    if (stack.find()) {
+                        if (!keptFrame && isBusinessFrame(stack.group(1))) {
+                            chain.lines.set(i);
+                            keptFrame = true;
+                            business = true;
+                        }
+                    } else if (!line.stripLeading().startsWith("... ")) {
+                        inStack = false;
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Format-aware GC pause duration parser (CS-013).
      * Parses total event pause duration ONLY for determinable HotSpot formats:
@@ -604,6 +773,9 @@ public final class JvmLogCompressor {
         int totalLines = lines.length;
         int rawBytes = utf8Length(safeText);
         FaultEvidence faults = new FaultEvidence(lines);
+        DumpEvidence dump = new DumpEvidence(lines);
+        DownstreamEvidence http = new DownstreamEvidence(lines);
+        boolean downstream = !http.chain.lines.isEmpty();
 
         String firstTs = null;
         String lastTs = null;
@@ -616,10 +788,11 @@ public final class JvmLogCompressor {
         Map<String, Integer> lockWaitCounts = new LinkedHashMap<>();
         Map<String, String> lockFirstLine = new LinkedHashMap<>();
 
-        boolean hasBusinessStack = false;
-        boolean hasCausedByChain = faults.hasStartupConcreteCause;
-        boolean hasJvmSignal = faults.oom || !faults.pauses.isEmpty() || faults.unknownDurationGcCount > 0;
-        boolean hasLockContention = false;
+        boolean hasBusinessStack = dump.business || http.business;
+        boolean hasCausedByChain = faults.hasStartupConcreteCause || http.cause;
+        boolean hasJvmSignal = downstream || !dump.cycle.lines.isEmpty() || faults.oom || !faults.pauses.isEmpty()
+                || faults.unknownDurationGcCount > 0;
+        boolean hasLockContention = dump.contention;
 
         int i = 0;
         while (i < totalLines) {
@@ -647,12 +820,16 @@ public final class JvmLogCompressor {
                 String desc = lockM.group(3).trim();
                 String key = kind + " <" + addr + "> " + desc;
                 if ("waiting to lock".equals(kind)) {
-                    hasLockContention = true;
                     lockWaitCounts.merge(key, 1, Integer::sum);
                     lockFirstLine.putIfAbsent(key, "L" + lineNo);
                 } else if ("locked".equals(kind)) {
                     lockFirstLine.putIfAbsent(key, "L" + lineNo);
                 }
+            }
+
+            if (http.chain.lines.get(i) || dump.cycle.lines.get(i)) {
+                i++;
+                continue;
             }
 
             // Detect exception/stack block starting here
@@ -670,7 +847,7 @@ public final class JvmLogCompressor {
                     int foldedFramework = 0;
                     int foldedStart = -1;
 
-                    while (j < totalLines) {
+                    while (j < totalLines && !http.chain.lines.get(j)) {
                         String next = lines[j];
                         int nextNo = j + 1;
                         Matcher cbM = CAUSED_BY.matcher(next);
@@ -751,7 +928,7 @@ public final class JvmLogCompressor {
 
         // Also check if business stack frames appear in thread dumps (even without Exception header)
         List<String> threadDumpBizAnchors = new ArrayList<>();
-        if (!threadStateCounts.isEmpty()) {
+        if (!threadStateCounts.isEmpty() && dump.blocked.lines.isEmpty() && dump.cycle.lines.isEmpty()) {
             Set<String> seenBiz = new LinkedHashSet<>();
             for (int k = 0; k < totalLines; k++) {
                 Matcher sfM = STACK_FRAME.matcher(lines[k]);
@@ -767,7 +944,9 @@ public final class JvmLogCompressor {
 
         boolean insufficientEvidence = faults.truncated
                 || faults.unresolvedStartupEventCount > 0
-                || (!faults.oom && !hasCausedByChain && !hasLockContention && exceptionBlocks.isEmpty());
+                || dump.incomplete
+                || (downstream && !http.concrete && !http.business && !faults.oom && exceptionBlocks.isEmpty())
+                || (!faults.oom && !http.business && !hasCausedByChain && !hasLockContention && exceptionBlocks.isEmpty());
         boolean cached = handleId != null && !handleId.isBlank();
 
         // Build mandatory header & footer first so budget accounting never drops handle/cache notices.
@@ -837,6 +1016,23 @@ public final class JvmLogCompressor {
                 }
             }
 
+            // Reserve space for each active extractor before generic stack folding.
+            int sectionsLeft = (dump.cycle.lines.isEmpty() ? 0 : 1)
+                    + (dump.blocked.lines.isEmpty() ? 0 : 1) + (downstream ? 1 : 0);
+            if (!dump.cycle.lines.isEmpty()) {
+                String cycle = dump.cycle.render("Java-level Deadlock Evidence", lines, remainingBodyBytes / sectionsLeft--);
+                body.append(cycle);
+                remainingBodyBytes -= utf8Length(cycle);
+            }
+            if (!dump.blocked.lines.isEmpty()) {
+                String blocked = dump.blocked.render("Blocked Threads and Locks", lines, remainingBodyBytes / sectionsLeft);
+                body.append(blocked);
+                remainingBodyBytes -= utf8Length(blocked);
+            }
+            // Budget retries now, but emit the original exception before downstream causes.
+            String chain = http.chain.render("Downstream HTTP / RPC Failures", lines, remainingBodyBytes);
+            remainingBodyBytes -= utf8Length(chain);
+
             // Priority 3: Exception & Caused-By Chains
             if (!exceptionBlocks.isEmpty() && remainingBodyBytes > 0) {
                 String secHeader = "\n## Exception & Caused-By Chains (Exact Original Line Numbers)\n";
@@ -870,6 +1066,8 @@ public final class JvmLogCompressor {
                     anyBudgetOmission = true;
                 }
             }
+
+            body.append(chain);
 
             // Priority 4: Thread State Summary / Top Blocked Locks / Business Frames
             if (!threadStateCounts.isEmpty() && remainingBodyBytes > 0) {
@@ -944,6 +1142,7 @@ public final class JvmLogCompressor {
 
             // Priority 6: Head & Tail Excerpt (when no fault patterns detected)
             if (exceptionBlocks.isEmpty() && threadStateCounts.isEmpty() && jvmSignals.isEmpty()
+                    && !downstream && dump.blocked.lines.isEmpty() && dump.cycle.lines.isEmpty()
                     && !faults.hasUnemittedAnchors() && faults.anchors.isEmpty()
                     && faults.pauses.isEmpty() && faults.unknownDurationGcCount == 0
                     && remainingBodyBytes > 0) {
