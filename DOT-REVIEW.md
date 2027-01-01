@@ -291,3 +291,14 @@ CS012/013及旧#1–6限定结案不变。仅维护独立审计文档；本轮�
 - **CS-008 PARTIAL**：新的真实JAR smoke是有限离线证据召回。stage1_head_to_head.py:211–217尚未检查result.isError；353–367无handle会跳过分页且召回合并summary/chunk；471–474仅按漏泄/召回门槛。不能单从10/10推导每次分页无错误；必需分页场景须明确验证句柄、isError、预期行及检索轮次。Java E2E才是本次明确分页/检索成功证据。真实等预算多轮模型/成熟Modern独立客户端仍待。其余旧#1–6和CS012/013保持限定结案。
 
 仅维护审计文档，未执行项目代码/API、触发CI或发布。
+
+
+## 审核记录 026 · 2027-01-01（UTC+8） — reserved evidence and concurrent isolation
+
+审核对象：main `cf3edd482e72ec76e864cf5ad580f270b092fc47`（相对025向前4、落后0，7文件），GPT-6.2 Astra Ultra独立复核。[CI53110954757/job164464551488](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53110954757/job/164464551488) Temurin21：core81（29 compressor+37 protocol/security+8 redaction+3 budget+4 concurrency）、stdio26（官方SDK E2E1+CLI4+subprocess21）、eval2=109/109，零失败/错误/跳过。真实构建JAR smoke 10/10固定证据召回，28次读取、28次目标行号标记出现，tool_errors=0、合成泄漏0、估算143298→11229、mean82.93ms/p95 206.31ms、process-group clean，LLM self-test 0 API；Stage2 8/8合成、40/40有限锚、112097→3629估算96.76%。不等于真实模型诊断或账单。
+
+- **CS-011 P2 VERIFIED（原混合预算/保留链门槛；原P1硬上限继续VERIFIED）**：JvmLogCompressor:1142–1168,1249–1302记录实际预留链索引及额度，先输出预留链，过大的非预留链不再提前break；Test:610–667覆盖长普通链+短OOM业务帧两种顺序、40条GC混排、1024B硬上限及省略说明。原80GC和512B普通省略词用例也保持通过。有限合成回归闭合，非任意日志组合或真实超大生产日志充分验证。
+- **CS-008 PARTIAL（分页验证改善但逐样本门槛仍待）**：stage1_head_to_head.py:211–219,352–391,494–503新增错误计数/读取计数、全局非零及逐调用目标行号标记断言；本次28/28是具体已执行读取的有限积极证据。不过:360读取 `raw_text`，而 FaultFixturesExportMain:40–53 的原始样本字段为 `raw_log`；:105,415–421未经重命名就传给run_shield_arm，到449–459输出行才进行重命名。因此当前缺失句柄检查未得到实际输入字节数，不能保证每个需分页的case执行读取；全局28/28不能证明遗漏case一定会被拒绝。:375还只是行号子串，不能证明同一已脱敏源行内容。建议对冻结语料独立确定每case是否需分页（按McpProtocolHandler:950–958的脱敏后UTF-8字节语义及已知契约），缺字段/应分页却无句柄/错行或错内容均须失败；逐case正负控并保留固定语料摘要。静态核对门槛缺口，未观察本次实际丢句柄。真实等预算盲测、完整usage及成熟外部Modern客户端仍待。
+- **新增并发与隔离测试通过（限定范围）**：EvidenceStore:220–258,395–418在同步区完成授权后才更新LRU，句柄与当前条目及保留墓碑判重；ProtocolConcurrencyAndStressTest:137–193用16个同进程独立handler共享store、4轮128唯一handle、960次交叉拒绝与精确本方L2/L3；:197–231分页/乱序/不可压缩契约，:236–271两MiB Unicode单行超容、1024B缓存不破坏、合法LRU提升、拒绝后顺序保持及注入重复handle两条11B计量。已修具体边界，不证明16个真实第三方客户端、跨进程或任意租户资源配额，SECURITY.md明确共享cap可跨会话逐出。
+
+当前[预发布 v0.1.0-preview](https://github.com/z1010223zero-pixel/mcp-context-shield/releases/tag/v0.1.0-preview)仍对应旧2361fbd，tag/资产元数据不变，不含上述修复；未下载/执行旧附件。CS014/015与其余旧#1–6/012/013有限验收继续有效。无新增确定运行时P1；仅维护审计文档，未运行项目代码、付费API、触发CI或改main/Issue/release。
