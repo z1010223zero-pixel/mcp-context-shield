@@ -39,11 +39,12 @@ public final class JvmLogCompressor {
             boolean insufficientEvidence
     ) {}
 
-    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile(
-            "(\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d{1,6})?(?:Z|[+-]\\d{2}:?\\d{2})?)"
-    );
+    private static final String RECORD_TIME = "\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}"
+            + "(?:[.,]\\d{1,6})?(?:Z|[+-]\\d{2}:?\\d{2})?"
+            + "|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \\d{1,2}, \\d{4} \\d{1,2}:\\d{2}:\\d{2} [AP]M";
+    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("(" + RECORD_TIME + ")");
     private static final Pattern NEW_LOG_RECORD_HEADER = Pattern.compile(
-            "^\\s*(?:\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}|\\[\\d+(?:\\.\\d+)?s?\\]\\[)"
+            "^\\s*(?:" + RECORD_TIME + "|\\[\\d+(?:\\.\\d+)?s?\\]\\[)"
     );
     private static final Pattern EXCEPTION_HEADER = Pattern.compile(
             "(?i)(?:Exception|Error|Throwable)(?:\\s*[:\\]]|\\s*$)"
@@ -84,7 +85,8 @@ public final class JvmLogCompressor {
                     + "|(?i)^\\s*(?:log|output|stack(?:\\s*trace)?|trace|excerpt|response)\\s+(?:was\\s+)?truncated\\b"
                     + "|Caused by:\\s*$"
     );
-    private static final Pattern STACK_FRAME = Pattern.compile("^\\s*at\\s+([\\w.$]+)\\(([^)]*)\\)");
+    private static final Pattern STACK_FRAME = Pattern.compile(
+            "^\\s*at\\s+(?:[\\w.]+(?:@[\\w.+-]+)?/)?([\\w.$]+)\\(([^)]*)\\)");
     private static final Pattern THREAD_STATE = Pattern.compile("java\\.lang\\.Thread\\.State:\\s*([A-Z_]+)");
     private static final Pattern LOCK_LINE = Pattern.compile("^\\s*-\\s*(waiting to lock|locked|parking to wait for)\\s+<([^>]+)>\\s*(.*)$");
     private static final Pattern DEADLOCK = Pattern.compile("Found (?:one|[1-9]\\d*) Java-level deadlocks?:");
@@ -112,8 +114,7 @@ public final class JvmLogCompressor {
             "org.apache.tomcat.",
             "io.netty.",
             "jdk.internal.",
-            "java.base/jdk.internal.",
-            "java.base/java.lang.reflect.",
+            "java.lang.reflect.",
             "sun.reflect.",
             "jakarta.servlet."
     );
@@ -964,7 +965,8 @@ public final class JvmLogCompressor {
 
             // Detect exception/stack block starting here
             boolean looksLikeStackStart = (EXCEPTION_HEADER.matcher(line).find() || CAUSED_BY.matcher(line).find())
-                    && (i + 1 < totalLines && (STACK_FRAME.matcher(lines[i + 1]).find() || CAUSED_BY.matcher(lines[i + 1]).find()));
+                    && i + 1 < totalLines && (STACK_FRAME.matcher(lines[i + 1]).find()
+                    || CAUSED_BY.matcher(lines[i + 1]).find() || SUPPRESSED.matcher(lines[i + 1]).find());
 
             if (looksLikeStackStart) {
                 totalExceptionBlocksSeen++;
@@ -984,16 +986,16 @@ public final class JvmLogCompressor {
                     while (j < totalLines && !http.chain.lines.get(j)) {
                         String next = lines[j];
                         int nextNo = j + 1;
-                        Matcher cbM = CAUSED_BY.matcher(next);
+                        boolean causedBy = CAUSED_BY.matcher(next).find();
                         Matcher sfM = STACK_FRAME.matcher(next);
-                        if (cbM.find()) {
+                        if (causedBy || SUPPRESSED.matcher(next).find()) {
                             if (foldedFramework > 0) {
                                 block.append("\n  ... [folded ").append(foldedFramework)
                                         .append(" framework frames L").append(foldedStart).append("-L").append(nextNo - 1).append("]");
                                 foldedFramework = 0;
                                 foldedStart = -1;
                             }
-                            hasCausedByChain = true;
+                            hasCausedByChain |= causedBy;
                             nonBizKeptInCause = 0;
                             String causeText = "L" + nextNo + ": " + faults.stackLine(lines, j, blockAnchors);
                             block.append("\n").append(causeText);
