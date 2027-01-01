@@ -68,7 +68,7 @@ public final class RedactionEngine {
                     + "(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\"\\s*:\\s*)"
                     + "|((?<!\\\\)\"(?:" + SENSITIVE_KEY_ALT + ")\"\\s*:\\s*)"
                     + "|(\\b(?:" + SENSITIVE_KEY_ALT + ")\\s*[:=]\\s*)"
-                    + ")(?=[{\\[])"
+                    + ")(?!\\[REDACTED:[A-Z0-9_]+(?::LINE_\\d+)?\\])(?=[{\\[])"
     );
 
     private static final Pattern URLENCODED_COMPOUND_HEADER = Pattern.compile(
@@ -80,8 +80,10 @@ public final class RedactionEngine {
 
     // Prefer the last @ within the authority. Keep the fallback for raw delimiters
     // in logged passwords, but don't mistake host:port or an IPv6 literal for userinfo.
+    private static final String USER_CHAR = "[^\\s:/@?#;\\[\\]\"]";
     private static final String USER_INFO =
-            "([^\\s:/@?#;\\[\\]\"]+:(?!\\d+[;/?#])(?:[^\\s/?#\"]+|[^\\s\"]+))(@)";
+            "(" + USER_CHAR + "(?:(?!%3A)" + USER_CHAR + ")*+(?::(?!\\d+[;/?#])|%3A)"
+                    + "(?:[^\\s/?#\"]+|[^\\s\"]+))(@)";
     // Scope user= to JDBC URLs so GC timing fields and ordinary user names survive.
     private static final String JDBC_PROPERTY_VALUE =
             "(?i)([?;&](?:user|password)=)(?!\\[REDACTED:|['\"])[^\\s\"<>&;]+";
@@ -122,12 +124,12 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "JWT_TOKEN",
-                    Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b"),
+                    Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}+"),
                     false
             ),
             new Rule(
                     "HTTP_SECRET_HEADER",
-                    Pattern.compile("(?i)(\\b(?:Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*)(?!\\[REDACTED:)([^\\r\\n]{4,})"),
+                    Pattern.compile("(?i)(\\b(?:Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\\s*:\\s*+)(?!\\[REDACTED:)([^\\r\\n]{4,})"),
                     false
             ),
             new Rule(
@@ -170,24 +172,26 @@ public final class RedactionEngine {
                     Pattern.compile("(?i)(?<!REDACTED:)(\\\\\"(?:" + SENSITIVE_KEY_ALT + ")\\\\\")(\\s*:\\s*\\\\\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\\\\\")(" + ESCAPED_VALUE_UNIT + "{4,}+)(\\\\\")"),
                     false
             ),
+            // Quoted units exclude the closing delimiter. Possessive repetition keeps
+            // long escaped values off the regex engine's recursive backtracking path.
             new Rule(
                     "KV_SECRET_JSON_LITERAL",
-                    Pattern.compile("(?i)(?<!REDACTED:)((?<!\\\\)\"(?:" + SENSITIVE_KEY_ALT + ")\")(\\s*:\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,})(\")"),
+                    Pattern.compile("(?i)(?<!REDACTED:)((?<!\\\\)\"(?:" + SENSITIVE_KEY_ALT + ")\")(\\s*:\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,}+)(\")"),
                     false
             ),
             new Rule(
                     "KV_SECRET_URLENCODED_QUOTED",
-                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*%3A(?:%20|\\+)*%22)(?!\\[REDACTED:|(?:null|true|false|none|empty)%22)((?:[^%\\r\\n]|%(?!22)){4,})(%22)"),
+                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*%3A(?:%20|\\+)*%22)(?!\\[REDACTED:|(?:null|true|false|none|empty)%22)((?:[^%\\r\\n]|%(?!22)){4,}+)(%22)"),
                     false
             ),
             new Rule(
                     "KV_SECRET_QUOTED_DQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,})(\")"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,}+)(\")"),
                     false
             ),
             new Rule(
                     "KV_SECRET_QUOTED_SQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:|(?:null|true|false|none|empty)')((?:[^'\\\\\\r\\n]|\\\\.){4,})(')"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:|(?:null|true|false|none|empty)')((?:[^'\\\\\\r\\n]|\\\\.){4,}+)(')"),
                     false
             ),
             // Malformed / genuinely unclosed escaped-JSON, nested JSON literal, URL-encoded JSON, or quoted secrets
@@ -220,7 +224,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET_URLENCODED",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(%3D|%3A)(?!%22|\\[REDACTED:|(?:null|true|false|none|empty)(?:[&\\s,.;}\\]\\)>]|%26|$))((?:[^%&\\s'\",;}\\]\\)>]|%(?!26|22)){4,})()"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(%3D|%3A)(?!%22|\\[REDACTED:|(?:null|true|false|none|empty)(?:[&\\s,.;}\\]\\)>]|%26|$))((?:[^%&\\s'\",;}\\]\\)>]|%(?!26|22)){4,}+)()"),
                     false
             ),
             new Rule(
