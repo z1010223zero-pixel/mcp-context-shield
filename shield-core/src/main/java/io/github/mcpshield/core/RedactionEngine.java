@@ -139,12 +139,13 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "JDBC_URL_CREDENTIAL",
-                    Pattern.compile("(?i)(jdbc:[a-z0-9:]+//[^\\s:/@]+:)([^\\s@]+)(@)"),
+                    Pattern.compile("(?i)(jdbc:[a-z0-9:]+//)([^\\s:/@]+:[^\\s@]+)(@)"),
                     false
             ),
             new Rule(
                     "URI_CREDENTIAL",
-                    Pattern.compile("(?i)([a-z][a-z0-9+.-]*://[^\\s:/@]+:)([^\\s@]+)(@)"),
+                    // The colon in a JDBC placeholder is not a user/password separator.
+                    Pattern.compile("(?i)([a-z][a-z0-9+.-]*://(?!\\[REDACTED:JDBC_URL_CREDENTIAL\\]@)[^\\s:/@]+:)([^\\s@]+)(@)"),
                     false
             ),
             new Rule(
