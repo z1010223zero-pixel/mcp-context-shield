@@ -14,6 +14,8 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 
 ### Security & Redaction
 
+- Avoided repeated URI scheme scans and recursive matching of percent-encoded whitespace. A second log redaction pass now skips an exact query marker while still masking any appended data.
+
 - Skip malformed UTF-8 stats rows and avoid overflow when estimating tokens for very large strings. Strip ANSI CSI sequences and binary controls from JVM summaries and recheck the cleaned text for sensitive fields.
 
 - Redact password-only Redis and Redis TLS URLs and JWTs with short claims payloads. Upstream list-change messages with an explicit null ID no longer invalidate the tool catalog.
@@ -25,6 +27,8 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 - Sanitized `ShieldStdioMain` CLI errors and validated `--stats` / `--stats-log` flags early before spawning upstream (`#20`).
 
 ### Stability & Extraction
+
+- Bounded backtracking on malformed GC tags, HTTP statuses and truncation markers. JVM fixture timestamps and counters now use locale-independent digits.
 - Clamped negative `thresholdBytes` values to zero. JVM summaries now count CRLF, LF and lone CR as line breaks and preserve the OOM diagnostic when a long prefix would hide it.
 - Fixed `JvmLogCompressor` failing to mark `has_caused_by_chain` when a `Caused by:` line itself carried the first downstream signal (`#22`).
 - Capped YAML config loading at 1 MiB, recovered truncated JSONL tails, and skipped oversized stats rows (`#21`).
@@ -34,6 +38,8 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 - Hardened stderr draining, stdout diagnostics, and reader shutdown join in `StdioProxyRunner` (`#17`).
 
 ### Tests
+
+- Added concurrent UTF-8 comparisons, double-redaction checks and one-second limits per adversarial input. The Stage 2 evaluation now asserts the reported 96.76% reduction and all 40 anchors.
 - Added pure-JVM `StdioFramingAndCancellationEdgeTest` covering batch/policy bypass rejection, >1 MiB single-line frames, unterminated EOF bursts, control characters, virtual tool malformed arguments, and allowlist/denylist precedence.
 - Added `RedactionFuzzAndConcurrencyStressTest` (288 deterministic redaction cases + 16-thread / 8-session `EvidenceStore` stress test), `MultiChainAndPolicyBoundaryTest`, and `ShieldCliAndBurstResilienceTest`.
 

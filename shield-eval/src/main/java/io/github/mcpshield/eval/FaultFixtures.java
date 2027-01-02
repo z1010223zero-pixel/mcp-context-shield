@@ -1,6 +1,7 @@
 package io.github.mcpshield.eval;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Synthetic JVM logs. allCases() is the frozen ten-case Stage 1 export (CS-008).
@@ -116,7 +117,7 @@ public final class FaultFixtures {
         int line = 1;
         // 350 lines of head noise (~35 KB)
         for (int i = 0; i < 350; i++, line++) {
-            sb.append(String.format("2026-12-28 09:%02d:%02d.123 INFO  [http-nio-8080-exec-%d] c.e.h.HealthCheck - heartbeat ok payload=status_green_cluster_node_a_0001\n",
+            sb.append(String.format(Locale.ROOT, "2026-12-28 09:%02d:%02d.123 INFO  [http-nio-8080-exec-%d] c.e.h.HealthCheck - heartbeat ok payload=status_green_cluster_node_a_0001\n",
                     (i / 60) % 60, i % 60, (i % 16) + 1));
         }
         // Buried mid-log root cause + secret
@@ -138,7 +139,7 @@ public final class FaultFixtures {
         line++;
         // 350 lines of tail noise (~35 KB)
         for (int i = 0; i < 350; i++, line++) {
-            sb.append(String.format("2026-12-28 09:%02d:%02d.889 INFO  [metrics-flush-1] c.e.m.MetricsReporter - flushed 128 gauges jdbc:postgresql://erp:Case1DbPass!@10.1.2.3/erp\n",
+            sb.append(String.format(Locale.ROOT, "2026-12-28 09:%02d:%02d.889 INFO  [metrics-flush-1] c.e.m.MetricsReporter - flushed 128 gauges jdbc:postgresql://erp:Case1DbPass!@10.1.2.3/erp\n",
                     10 + (i / 60) % 50, i % 60));
         }
         return new FaultCase(
@@ -157,7 +158,7 @@ public final class FaultFixtures {
         StringBuilder sb = new StringBuilder();
         int line = 1;
         for (int i = 0; i < 300; i++, line++) {
-            sb.append(String.format("2026-12-28 10:00:%02d.100 INFO  [worker-%d] c.e.s.SyncJob - processed batch #%d rows=500 elapsedMs=42\n",
+            sb.append(String.format(Locale.ROOT, "2026-12-28 10:00:%02d.100 INFO  [worker-%d] c.e.s.SyncJob - processed batch #%d rows=500 elapsedMs=42\n",
                     i % 60, (i % 8) + 1, i));
         }
         // Multi-line 5-line PEM private key BEFORE the root cause (tests 1-to-1 line number preservation!)
@@ -181,7 +182,7 @@ public final class FaultFixtures {
         sb.append("\tat com.erp.contract.ContractExportService.toUtf8Payload(ContractExportService.java:355)\n"); line++;
 
         for (int i = 0; i < 350; i++, line++) {
-            sb.append(String.format("2026-12-28 10:10:%02d.900 INFO  [health-check] c.e.h.Probe - liveness probe ok mem_free_mb=120\n", i % 60));
+            sb.append(String.format(Locale.ROOT, "2026-12-28 10:10:%02d.900 INFO  [health-check] c.e.h.Probe - liveness probe ok mem_free_mb=120\n", i % 60));
         }
         return new FaultCase(
                 "case2_oom_multiline_pem",
