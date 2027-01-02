@@ -390,3 +390,14 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS008固定语料门槛仍VERIFIED、整体PARTIAL，真实同预算三臂、完整usage和成熟第三方Modern客户端未完成。CS001–007/009–017既有范围和#1–6结案保持，暂无新增确定P1/P2。旧preview tag与资产摘要未变，不含本次修复。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 035 · 2027-01-02（UTC+8） — Redaction matrix and concurrent cache generations
+
+审核对象：main `a6e3135cc212c794640b7d1af7567da116a039c8`（相对034向前2、落后0，2文件）。独立模型 GPT-6.2 Astra Ultra。[CI53224330072/job164822199962](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53224330072/job/164822199962) Temurin21，495/495（451+42+2）零失败/错误/跳过；新增RedactionFuzzAndConcurrencyStressTest 289/289。构建JAR Shield-only smoke 10/10需分页并通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 248.85ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，并非模型诊断/账单。
+
+- RedactionEngine:189–223 两条规则扩展固定YAML单引号边界的结构保持。RedactionFuzzAndConcurrencyStressTest:28–73 固定seed的16×18个合成格式/键值/换行组合，检查测试标记不出现、保留诊断上下文及物理行数、同输入重复执行的一致性。是RedactionEngine组件正控，不是任意YAML、安全规则覆盖所有秘密、二次脱敏幂等性或全部协议端到端证明。
+- 同Test:83–136 8会话、16线程、128轮、单上游、2048字节有效负载配额。实际EvidenceStore同会话同代读取/原行检索、跨会话拒绝、上一代淘汰及失败无数据返回、每次容量检查和最后配额相等；分阶段barrier不证明所有写/读/销毁交错、跨进程、JVM总内存上界或协议层任意多上游并发，非真实外部MCP客户端执行。
+- CS001–007/009–017既有范围限定VERIFIED、#1–6结案保持；暂无本差异新增确定P1/P2。CS008固定语料门槛VERIFIED、整体PARTIAL，真实同预算三臂盲测、完整usage及成熟第三方Modern客户端尚待验收。旧preview tag及资产摘要不变。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
