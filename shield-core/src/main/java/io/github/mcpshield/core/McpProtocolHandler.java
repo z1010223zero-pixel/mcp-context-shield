@@ -742,7 +742,9 @@ public final class McpProtocolHandler {
             activeVirtualToolIds.clear();
         }
         List<String> errors = new ArrayList<>();
-        String exitDetail = reason != null && reason.matches("exitCode=-?[0-9]{1,10}") ? " (" + reason + ")" : "";
+        String exitDetail = reason != null
+                && reason.matches("(exitCode=-?[0-9]{1,10}|(upstream|client)_frame_exceeded_limit=[0-9]{1,10})")
+                ? " (" + reason + ")" : "";
         for (PendingClientCall pending : drained) {
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
