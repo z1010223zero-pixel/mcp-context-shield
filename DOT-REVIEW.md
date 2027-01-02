@@ -446,3 +446,14 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS019仍OPEN：压缩/缓存分行生产代码未变，新CRLF测试针对PEM及stdio传输，并非实际检索锚。CS001–007/009–018原范围限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview tag/资产摘要不变，不含后续修复；未发现新增确定P1。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 040 · 2027-01-02（UTC+8） — Physical line contract and shutdown interruption
+
+审核对象：main `714dc0c46191ebe1a27660b13024baadd24f1ad8`（相对039向前4、落后0，7文件）。独立模型 GPT-6.2 Astra Ultra。[CI53264952771/job164952182094](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53264952771/job/164952182094) Temurin21，540/540（480+58+2），零失败/错误/跳过；SharedLineNumberContractTest 5/5，StdioProxyShutdownAndCliMatrixTest 9/9。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 229.03ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，不是模型诊断或账单。
+
+- **CS019 P2 VERIFIED（原行号契约）**：EvidenceStore:190–213,258–274和JvmLogCompressor:915共享物理分行；字节计量在已脱敏字符串分行前。SharedLineNumberContractTest:104–156,159–242以真实handler、tools/list→tools/call→实际返回handle→search/read，mixed含末尾空行5/L4、CR-only/CRLF/LF各4/L3、CR-only多行脱敏6/L5。四个未修改正文的ASCII样例检查UTF-8字节，脱敏例核查摘要和OOM锚，非所有缓存正文脱敏的独立证明。非外部MCP客户端/新样例shaded进程；EvidenceStore:314–319页内容固定LF拼接，CRLF保留行尾CR，孤CR呈现为LF，不承诺任意混合原始字节逐字还原。
+- **CS020 P2 VERIFIED（原限定清理路径）**：StdioProxyRunner:488–552,563–624记录中断并完成有界等待、待答终态、会话清理，最后恢复中断状态并传播异常。StdioProxyShutdownAndCliMatrixTest:201–310真实直接JVM子进程ready、输入EOF、runner TIMED_WAITING且输出可写后中断，断言InterruptedException、ID1恰一条-32099且finally检查直接子进程已退出；:132–140同时增强活跃会话中断终态。TIMED_WAITING证明限时等待状态，不证明必定停留在stopUpstream这一方法；未逐个join/二次中断/任意输出背压、独立探针确认缓存清理、进程树或真实客户端断线。生产控制流与有限真实子进程证据足以通过原窄范围，不泛化关停保证。
+- CS018 tracker已同步，CS019/020待同步；CS001–007/009–020既定范围限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage、成熟第三方Modern客户端待验）。旧preview tag/资产摘要不变，未发现本轮新增确定P1/P2。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
