@@ -1,5 +1,6 @@
 package io.github.mcpshield.stdio;
 
+import io.github.mcpshield.core.RedactionEngine;
 import io.github.mcpshield.core.ShieldConfig;
 import io.github.mcpshield.core.StatsLogger;
 
@@ -120,7 +121,8 @@ public final class ShieldStdioMain {
 
     static String formatStats(Path statsPath) throws Exception {
         if (statsPath == null || !Files.exists(statsPath)) {
-            return "No stats file found at: " + statsPath + System.lineSeparator();
+            String safePath = new RedactionEngine().redactLine(String.valueOf(statsPath));
+            return "No stats file found at: " + safePath + System.lineSeparator();
         }
         StatsLogger.Totals totals = StatsLogger.aggregate(statsPath);
         return String.join(System.lineSeparator(),
