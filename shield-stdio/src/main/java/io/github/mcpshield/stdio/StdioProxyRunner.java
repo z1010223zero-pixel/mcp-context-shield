@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -483,9 +484,12 @@ public final class StdioProxyRunner {
             }
         });
 
-        int exitCode;
+        int exitCode = 137;
+        AtomicReference<InterruptedException> shutdownInterrupt = new AtomicReference<>();
         try {
             sessionDone.await();
+        } catch (InterruptedException ie) {
+            shutdownInterrupt.compareAndSet(null, ie);
         } finally {
             // 1. Atomically freeze all new admissions (upstream requests AND virtual tool submissions) before draining (CS-009)
             synchronized (virtualAdmissionLock) {
@@ -511,7 +515,7 @@ public final class StdioProxyRunner {
                 }
             } catch (InterruptedException ie) {
                 virtualToolExecutor.shutdownNow();
-                Thread.currentThread().interrupt();
+                shutdownInterrupt.compareAndSet(null, ie);
             }
             for (String vKey : new ArrayList<>(activeVirtualDispatches.keySet())) {
                 JsonNode pendingVId = activeVirtualDispatches.remove(vKey);
@@ -521,14 +525,14 @@ public final class StdioProxyRunner {
                 }
             }
 
-            // 3. Bounded upstream shutdown: never hang indefinitely on waitFor()
-            exitCode = stopUpstream(upstream, proxyErr);
-            stdinCloser.join(200L);
-            clientInPump.join(200L);
+            // 3. Bounded upstream shutdown: complete direct-child termination even if interrupted (CS-020)
+            exitCode = stopUpstream(upstream, proxyErr, shutdownInterrupt);
+            joinBoundedUninterruptibly(stdinCloser, 200L, shutdownInterrupt);
+            joinBoundedUninterruptibly(clientInPump, 200L, shutdownInterrupt);
 
-            // 4. Wait bounded time for stdout/stderr pumps to finish draining
-            upstreamOutPump.join(graceShutdownMs);
-            stderrPump.join(graceShutdownMs);
+            // 4. Wait bounded time for stdout/stderr pumps to finish draining even if interrupted (CS-020)
+            joinBoundedUninterruptibly(upstreamOutPump, graceShutdownMs, shutdownInterrupt);
+            joinBoundedUninterruptibly(stderrPump, graceShutdownMs, shutdownInterrupt);
 
             // 5. Atomically emit exact-once JSON-RPC errors for any still-pending client calls (never auto-retry)
             String reason = upstreamOversizedFrame.get()
@@ -543,6 +547,11 @@ public final class StdioProxyRunner {
 
             store.clearSession(sessionId);
         }
+        InterruptedException pendingInterrupt = shutdownInterrupt.get();
+        if (pendingInterrupt != null) {
+            Thread.currentThread().interrupt();
+            throw pendingInterrupt;
+        }
         return exitCode;
     }
 
@@ -551,7 +560,7 @@ public final class StdioProxyRunner {
         return line.stripLeading().regionMatches(true, 0, "Content-Length:", 0, "Content-Length:".length());
     }
 
-    private int stopUpstream(Process upstream, PrintStream proxyErr) throws InterruptedException {
+    private int stopUpstream(Process upstream, PrintStream proxyErr, AtomicReference<InterruptedException> shutdownInterrupt) {
         // Process.destroy() may close streams synchronously behind a blocked writer.
         ProcessHandle child = upstream.toHandle();
         try {
@@ -561,14 +570,56 @@ public final class StdioProxyRunner {
                 if (!upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS)) {
                     proxyErr.println("[mcp-shield] Upstream ignored destroy(); sending destroyForcibly()");
                     child.destroyForcibly();
-                    upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
+                    waitForBoundedUninterruptibly(upstream, forceShutdownMs, shutdownInterrupt);
                 }
             }
             return upstream.isAlive() ? 137 : upstream.exitValue();
         } catch (InterruptedException interrupted) {
+            shutdownInterrupt.compareAndSet(null, interrupted);
             child.destroyForcibly();
-            upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
-            throw interrupted;
+            waitForBoundedUninterruptibly(upstream, forceShutdownMs, shutdownInterrupt);
+            return upstream.isAlive() ? 137 : upstream.exitValue();
+        }
+    }
+
+    private static void waitForBoundedUninterruptibly(
+            Process process,
+            long timeoutMs,
+            AtomicReference<InterruptedException> shutdownInterrupt
+    ) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+        while (process.isAlive()) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return;
+            }
+            try {
+                if (process.waitFor(remainingNanos, TimeUnit.NANOSECONDS)) {
+                    return;
+                }
+            } catch (InterruptedException ie) {
+                shutdownInterrupt.compareAndSet(null, ie);
+            }
+        }
+    }
+
+    private static void joinBoundedUninterruptibly(
+            Thread thread,
+            long timeoutMs,
+            AtomicReference<InterruptedException> shutdownInterrupt
+    ) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+        while (thread.isAlive()) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return;
+            }
+            long waitMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+            try {
+                thread.join(waitMs);
+            } catch (InterruptedException ie) {
+                shutdownInterrupt.compareAndSet(null, ie);
+            }
         }
     }
 

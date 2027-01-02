@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -130,6 +132,12 @@ class StdioProxyShutdownAndCliMatrixTest {
             assertFalse(session.isAlive(), "runner stalled with client still open");
             if ("stall".equals(mode)) {
                 assertInstanceOf(InterruptedException.class, failure.get());
+                assertFalse(err.toString(UTF_8).contains(CANARY));
+                List<JsonNode> messages = new ArrayList<>();
+                for (String line : out.toString(UTF_8).lines().toList()) messages.add(JSON.readTree(line));
+                assertEquals(1, messages.size(), "Interrupted active session must still emit exact-once terminal error");
+                assertEquals(1, messages.getFirst().path("id").asInt());
+                assertEquals(-32099, messages.getFirst().at("/error/code").asInt());
                 return null;
             }
             assertNull(failure.get());
@@ -188,6 +196,118 @@ class StdioProxyShutdownAndCliMatrixTest {
 
     @Test void interruptionReapsUncooperativePeerAndPropagates() throws Exception {
         run("stall", REQUEST);
+    }
+
+    @Test void shutdownInterruptionDuringUpstreamWaitEmitsExactOnceTerminalErrorAndReapsPeer(@TempDir Path tempDir) throws Exception {
+        Path pid = tempDir.resolve("shutdown-interrupt.pid");
+        CountDownLatch peerReady = new CountDownLatch(1);
+        CountDownLatch clientEofSent = new CountDownLatch(1);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        // Long graceShutdownMs (5s) so after client EOF triggers shutdown, the runner deterministically
+        // enters stopUpstream()'s upstream.waitFor(graceShutdownMs) where we deliver the interrupt (CS-020).
+        StdioProxyRunner runner = new StdioProxyRunner(
+                ShieldConfig.defaults(),
+                command(Peer.class, "stall", pid.toString(), CANARY),
+                5_000,
+                1_000,
+                64 * 1024,
+                256
+        );
+        byte[] payload = REQUEST.getBytes(UTF_8);
+        InputStream synchronizedClientIn = new InputStream() {
+            private int pos = 0;
+
+            @Override
+            public int read() throws IOException {
+                if (pos < payload.length) {
+                    return payload[pos++] & 0xFF;
+                }
+                try {
+                    peerReady.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                clientEofSent.countDown();
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (pos < payload.length) {
+                    int n = Math.min(len, payload.length - pos);
+                    System.arraycopy(payload, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+                try {
+                    peerReady.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                clientEofSent.countDown();
+                return -1;
+            }
+        };
+
+        try (PrintStream diagnostics = new PrintStream(new OutputStream() {
+            private final StringBuilder line = new StringBuilder();
+            @Override public void write(int b) {
+                err.write(b);
+                if (b == '\n') {
+                    if (line.toString().contains("ready")) peerReady.countDown();
+                    line.setLength(0);
+                } else {
+                    line.append((char) b);
+                }
+            }
+        }, true, UTF_8)) {
+            Thread session = Thread.startVirtualThread(() -> {
+                try {
+                    runner.run(synchronizedClientIn, out, diagnostics);
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            });
+
+            // 1. Wait until peer has received REQUEST and clientIn has returned EOF to initiate shutdown
+            assertTrue(peerReady.await(8, TimeUnit.SECONDS), "peer did not signal READY");
+            assertTrue(clientEofSent.await(8, TimeUnit.SECONDS), "client EOF was not sent");
+
+            // 2. Wait deterministically until runner thread is blocked inside shutdown waitFor(graceShutdownMs)
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (session.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < waitDeadline) {
+                Thread.onSpinWait();
+            }
+            assertEquals(Thread.State.TIMED_WAITING, session.getState(),
+                    "runner should be in TIMED_WAITING inside stopUpstream()");
+
+            // 3. Interrupt during shutdown while client output stream is still writable
+            session.interrupt();
+            session.join(12_000);
+            assertFalse(session.isAlive(), "runner stalled after shutdown interrupt");
+
+            // 4. Verify InterruptedException propagated, exact-once terminal error emitted for id=1, and no leak
+            assertInstanceOf(InterruptedException.class, failure.get());
+            assertFalse(err.toString(UTF_8).contains(CANARY));
+            List<JsonNode> messages = new ArrayList<>();
+            for (String line : out.toString(UTF_8).lines().toList()) {
+                messages.add(JSON.readTree(line));
+            }
+            assertEquals(1, messages.size(), "Expected exact-once terminal error for accepted id=1, got: " + messages);
+            assertEquals(1, messages.getFirst().path("id").asInt());
+            assertEquals(-32099, messages.getFirst().at("/error/code").asInt());
+        } finally {
+            long child = Long.parseLong(Files.readString(pid));
+            var orphan = ProcessHandle.of(child).filter(ProcessHandle::isAlive);
+            if (orphan.isPresent()) {
+                orphan.get().destroyForcibly();
+                orphan.get().onExit().get(5, TimeUnit.SECONDS);
+                fail("runner left a live peer after shutdown interrupt");
+            }
+        }
     }
 
     private void cli(int expected, String... args) throws Exception {
