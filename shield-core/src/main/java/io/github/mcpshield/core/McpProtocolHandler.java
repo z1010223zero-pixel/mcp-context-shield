@@ -1,5 +1,8 @@
 package io.github.mcpshield.core;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -125,7 +128,9 @@ public final class McpProtocolHandler {
     }
 
     // A verbatim forward must not let another parser select a different tool or ID.
-    private final ObjectMapper mapper = new ObjectMapper().enable(
+    private final ObjectMapper mapper = new ObjectMapper(JsonFactory.builder()
+            .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(256).build())
+            .build()).enable(
             DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private final ShieldConfig config;
     private final RedactionEngine redactor;
@@ -304,7 +309,7 @@ public final class McpProtocolHandler {
             if (!obj.has("id") || obj.get("id").isNull() || !isValidRequestId(obj.get("id"))) {
                 return VirtualToolAdmission.notVirtual();
             }
-            if (!obj.has("method") || !"tools/call".equals(obj.get("method").asText())) {
+            if (obj.has("result") || obj.has("error") || !"tools/call".equals(obj.get("method").asText())) {
                 return VirtualToolAdmission.notVirtual();
             }
             JsonNode params = obj.get("params");
@@ -381,6 +386,8 @@ public final class McpProtocolHandler {
         JsonNode root;
         try {
             root = mapper.readTree(rawJson);
+        } catch (StreamConstraintsException e) {
+            return Action.toClient(errorJson(null, -32600, "JSON-RPC message exceeds parser limits"));
         } catch (Exception e) {
             return Action.toClient(errorJson(null, -32700, "Parse error from client"));
         }
@@ -389,23 +396,14 @@ public final class McpProtocolHandler {
                     "Invalid Request: JSON-RPC message must be a single JSON object (batching unsupported)"));
         }
 
-        if (obj.has("method") && !obj.get("method").isTextual()) {
-            JsonNode maybeId = obj.get("id");
-            return Action.toClient(errorJson(isValidRequestId(maybeId) ? maybeId : null, -32600,
-                    "Invalid Request: JSON-RPC method must be a string"));
-        }
-
-        boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
-        boolean hasId = obj.has("id") && !obj.get("id").isNull();
-
-        // Client -> Server RESPONSE to a server-initiated request (Classic bidirectional flow):
-        // forward verbatim without touching clientPending so both directions stay completely isolated.
-        if (!hasMethod && hasId) {
+        // Client responses to server requests share the wire but never own a client pending ID.
+        if (!obj.has("method") && isValidRequestId(obj.get("id")) && isResponse(obj)) {
             return Action.toUpstream(rawJson);
         }
-
-        if (!hasMethod) {
-            return Action.toUpstream(rawJson);
+        if (!obj.path("method").isTextual() || obj.path("method").asText().isBlank()
+                || obj.has("result") || obj.has("error")) {
+            JsonNode id = obj.get("id");
+            return Action.toClient(errorJson(isValidRequestId(id) ? id : null, -32600, "Invalid Request"));
         }
 
         String method = obj.get("method").asText();
@@ -427,7 +425,6 @@ public final class McpProtocolHandler {
         if ("tools/call".equals(method) && !validToolParams(obj.get("params"))) {
             return Action.toClient(errorJson(idNode, -32602, "Expected a tool name and optional arguments object"));
         }
-        detectProtocolFromClientRequest(method, obj);
         if ("tools/call".equals(method)) {
             JsonNode params = obj.get("params");
             String toolName = params.get("name").textValue();
@@ -454,7 +451,7 @@ public final class McpProtocolHandler {
                         stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "EXECUTION_DENIED",
                                 0, 0, 0, 0, 0, 0L);
                         return Action.toClient(errorJson(idNode, -32001,
-                                "Execution denied by policy for tool: " + toolName));
+                                "Execution denied by policy"));
                     }
                     if (clientPending.size() + activeVirtualToolIds.size() >= maxPendingClientCalls) {
                         stats.record(sessionId, safeProtocol(), redactor.redactLine(toolName), "PENDING_CAPACITY_REJECTED",
@@ -462,6 +459,7 @@ public final class McpProtocolHandler {
                         return Action.toClient(errorJson(idNode, -32029,
                                 "In-flight client request capacity reached (max=" + maxPendingClientCalls + "); retry later"));
                     }
+                    detectProtocolFromClientRequest(method, obj);
                     long sendGen;
                     ToolMeta sendMeta;
                     synchronized (catalogLock) {
@@ -473,11 +471,17 @@ public final class McpProtocolHandler {
                     ));
                     return Action.toUpstream(rawJson);
                 }
+                if (clientPending.size() + activeVirtualToolIds.size() >= maxPendingClientCalls) {
+                    return Action.toClient(errorJson(idNode, -32029, "In-flight client request capacity reached"));
+                }
+                detectProtocolFromClientRequest(method, obj);
+                activeVirtualToolIds.add(idKey);
             }
-            if (localKind == VirtualToolKind.READ_CHUNK) {
-                return Action.toClient(handleVirtualReadChunk(idNode, params, toolName));
+            try {
+                return Action.toClient(executeVirtualTool(new VirtualToolDispatch(idNode, localKind, toolName, params)));
+            } finally {
+                releaseVirtualToolId(idNode);
             }
-            return Action.toClient(handleVirtualSearch(idNode, params, toolName));
         }
 
         String requestCursor = null;
@@ -503,6 +507,7 @@ public final class McpProtocolHandler {
                 return Action.toClient(errorJson(idNode, -32029,
                         "In-flight client request capacity reached (max=" + maxPendingClientCalls + "); retry later"));
             }
+            detectProtocolFromClientRequest(method, obj);
             long sendGen;
             PaginationChain boundChain = null;
             if ("tools/list".equals(method)) {
@@ -528,6 +533,10 @@ public final class McpProtocolHandler {
             ));
         }
         return Action.toUpstream(rawJson);
+    }
+
+    private static boolean isResponse(ObjectNode obj) {
+        return obj.has("result") ? !obj.has("error") : obj.path("error").isObject();
     }
 
     public Action onUpstreamMessage(String rawJson) {
@@ -566,13 +575,17 @@ public final class McpProtocolHandler {
             return finalizeClientEgress(obj, rawJson, false);
         }
 
+        // Only a terminal response can consume a pending request.
+        if (obj.has("method") || !isResponse(obj)) {
+            return new Action(null, null);
+        }
         String idKey = idKey(obj.get("id"));
         PendingClientCall pending;
         synchronized (lifecycleLock) {
             pending = clientPending.remove(idKey);
         }
         if (pending == null) {
-            return finalizeClientEgress(obj, rawJson, false);
+            return new Action(null, null);
         }
 
         // Full egress redaction on JSON-RPC error responses (error.message + error.data + _meta)
@@ -582,6 +595,17 @@ public final class McpProtocolHandler {
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_ERROR",
                     rawJson.length(), rawJson.length(), 0, 0, redactions, ms);
+            // Standard protocol errors may contain upstream diagnostics and filesystem paths.
+            int code = obj.at("/error/code").asInt();
+            String message = switch (code) {
+                case -32600 -> "Invalid Request";
+                case -32601 -> "Method not found";
+                case -32602 -> "Invalid params";
+                default -> null;
+            };
+            if (message != null) {
+                return Action.toClient(errorJson(pending.idNode(), code, message));
+            }
             return Action.toClient(toJson(obj));
         }
 
@@ -663,27 +687,26 @@ public final class McpProtocolHandler {
     public Optional<String> failSinglePendingClientCall(String rawClientJson, String reason) {
         try {
             JsonNode root = mapper.readTree(rawClientJson);
-            if (!(root instanceof ObjectNode obj) || !obj.has("id") || !isValidRequestId(obj.get("id"))) {
+            if (!(root instanceof ObjectNode obj) || !obj.path("method").isTextual() || !isValidRequestId(obj.get("id"))) {
                 return Optional.empty();
             }
             String key = idKey(obj.get("id"));
             PendingClientCall pending;
             synchronized (lifecycleLock) {
-                pending = clientPending.remove(key);
-            }
-            if (pending == null) {
-                return Optional.empty();
+                pending = clientPending.get(key);
+                if (pending == null || !pending.method().equals(obj.get("method").textValue())) {
+                    return Optional.empty();
+                }
+                clientPending.remove(key);
             }
             releaseInFlightPaginationChain(pending, true);
-            String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_WRITE_FAILED",
                     0, 0, 0, 0, 0, ms);
             return Optional.of(errorJson(
                     pending.idNode(),
                     -32099,
-                    "Upstream write failed (" + safeReason
-                            + "); execution outcome is unknown and the request was NOT automatically retried"
+                    "Upstream write failed; execution outcome is unknown and the request was NOT automatically retried"
             ));
         } catch (Exception e) {
             return Optional.empty();
@@ -719,7 +742,7 @@ public final class McpProtocolHandler {
             activeVirtualToolIds.clear();
         }
         List<String> errors = new ArrayList<>();
-        String safeReason = redactor.redactLine(reason == null ? "unknown" : reason);
+        String exitDetail = reason != null && reason.matches("exitCode=-?[0-9]{1,10}") ? " (" + reason + ")" : "";
         for (PendingClientCall pending : drained) {
             long ms = (System.nanoTime() - pending.startedNanos()) / 1_000_000L;
             stats.record(sessionId, safeProtocol(), redactor.redactLine(pending.toolName()), "UPSTREAM_EXITED_PENDING",
@@ -727,8 +750,8 @@ public final class McpProtocolHandler {
             errors.add(errorJson(
                     pending.idNode(),
                     -32099,
-                    "Upstream process exited unexpectedly (" + safeReason
-                            + "); execution outcome is unknown and the request was NOT automatically retried"
+                    "Upstream process exited unexpectedly" + exitDetail
+                            + "; execution outcome is unknown and the request was NOT automatically retried"
             ));
         }
         return errors;
@@ -954,7 +977,7 @@ public final class McpProtocolHandler {
                 stats.record(sessionId, safeProtocol(), safeToolName, "STRICT_REJECT_" + contractViolation,
                         0, 0, 0, 0, metaRedactions, latencyMs);
                 return errorJson(envelope.get("id"), -32010,
-                        "Strict mode rejected unsupported content contract (" + contractViolation + ") for tool: " + toolName);
+                        "Strict mode rejected unsupported content contract (" + contractViolation + ")");
             }
             int bodyRedactions = config.strictMode() ? redactor.redactJsonTree(envelope) : 0;
             stats.record(sessionId, safeProtocol(), safeToolName, "PASSTHROUGH_" + contractViolation,

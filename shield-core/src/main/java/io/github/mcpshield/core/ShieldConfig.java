@@ -138,9 +138,14 @@ public record ShieldConfig(
         LoaderOptions options = new LoaderOptions();
         options.setAllowDuplicateKeys(false);
         Yaml yaml = new Yaml(new SafeConstructor(options));
+        byte[] bytes;
         try (InputStream in = Files.newInputStream(path)) {
-            // Bound the input itself, including comments and multibyte text.
-            byte[] bytes = in.readNBytes(MAX_YAML_BYTES + 1);
+            bytes = in.readNBytes(MAX_YAML_BYTES + 1);
+        } catch (IOException | SecurityException e) {
+            // Filesystem exceptions include the caller's path. Keep validation errors separate.
+            throw new IOException("Cannot read configuration");
+        }
+        try {
             if (bytes.length > MAX_YAML_BYTES) {
                 throw new IOException("Configuration exceeds 1 MiB");
             }
