@@ -8,6 +8,7 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 
 ### Security & Redaction
 - Rejected JSON-RPC batch arrays / non-object client messages and non-string `method` values with `-32600` in `McpProtocolHandler`, closing a policy-bypass path where batch arrays forwarded directly to upstream.
+- Clamped negative numeric metrics in `StatsLogger.record`, used saturating addition in `StatsLogger.aggregate`, and redacted missing stats paths in `ShieldStdioMain.formatStats`.
 - Fixed `RedactionEngine` leaking secret suffixes after doubled apostrophes (`''`) in YAML single-quoted values (`#23`).
 - Hardened JSON-RPC envelope validation and adversarial redaction rules (`#16`).
 - Sanitized `ShieldStdioMain` CLI errors and validated `--stats` / `--stats-log` flags early before spawning upstream (`#20`).

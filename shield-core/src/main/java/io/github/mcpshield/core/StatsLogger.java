@@ -89,12 +89,17 @@ public final class StatsLogger {
                 calls++;
                 if (action.startsWith("COMPRESSED")) compressed++;
                 else if (action.contains("DENIED") || action.contains("REJECT")) denied++;
-                redactions += row.get("redactions").intValue();
-                rawTok += row.get("estRawTokens").intValue();
-                outTok += row.get("estOutTokens").intValue();
+                redactions = saturatingAdd(redactions, row.get("redactions").intValue());
+                rawTok = saturatingAdd(rawTok, row.get("estRawTokens").intValue());
+                outTok = saturatingAdd(outTok, row.get("estOutTokens").intValue());
             }
         }
         return new Totals(calls, compressed, denied, redactions, rawTok, outTok);
+    }
+
+    private static long saturatingAdd(long a, int b) {
+        if (b <= 0) return a;
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
     }
 
     private static String readRow(InputStream in, byte[] buffer) throws IOException {
@@ -143,12 +148,12 @@ public final class StatsLogger {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("timestamp", Instant.now().toString());
             row.put("action", action != null && ACTIONS.contains(action) ? action : "OTHER");
-            row.put("rawBytes", rawBytes);
-            row.put("outBytes", outBytes);
-            row.put("estRawTokens", estRawTokens);
-            row.put("estOutTokens", estOutTokens);
-            row.put("redactions", redactions);
-            row.put("latencyMs", latencyMs);
+            row.put("rawBytes", Math.max(0, rawBytes));
+            row.put("outBytes", Math.max(0, outBytes));
+            row.put("estRawTokens", Math.max(0, estRawTokens));
+            row.put("estOutTokens", Math.max(0, estOutTokens));
+            row.put("redactions", Math.max(0, redactions));
+            row.put("latencyMs", Math.max(0L, latencyMs));
             String line = MAPPER.writeValueAsString(row) + "\n";
             synchronized (APPEND_LOCK) {
                 // Separate the new event from a partial write left by a crash.
