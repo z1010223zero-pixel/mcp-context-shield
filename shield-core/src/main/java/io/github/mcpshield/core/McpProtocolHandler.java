@@ -385,7 +385,14 @@ public final class McpProtocolHandler {
             return Action.toClient(errorJson(null, -32700, "Parse error from client"));
         }
         if (!(root instanceof ObjectNode obj)) {
-            return Action.toUpstream(rawJson);
+            return Action.toClient(errorJson(null, -32600,
+                    "Invalid Request: JSON-RPC message must be a single JSON object (batching unsupported)"));
+        }
+
+        if (obj.has("method") && !obj.get("method").isTextual()) {
+            JsonNode maybeId = obj.get("id");
+            return Action.toClient(errorJson(isValidRequestId(maybeId) ? maybeId : null, -32600,
+                    "Invalid Request: JSON-RPC method must be a string"));
         }
 
         boolean hasMethod = obj.has("method") && obj.get("method").isTextual();
