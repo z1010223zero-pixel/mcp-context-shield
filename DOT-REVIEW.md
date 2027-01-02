@@ -434,3 +434,15 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS001–007/009–018原范围限定VERIFIED，#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview tag、资产摘要不变，不含后续修复；未发现新的确定P1。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 039 · 2027-01-02（UTC+8） — Stdio termination and redaction boundaries
+
+审核对象：main `0b92860edcdc675dda2e2292c3291dbafd396644`（相对038向前4、落后0，7文件）。独立模型 GPT-6.2 Astra Ultra。[CI53259488818/job164934982078](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53259488818/job/164934982078) Temurin21，534/534（475+57+2），零失败/错误/跳过；新增RedactionAndProtocolBoundaryMatrixTest 15/15、StdioProxyShutdownAndCliMatrixTest 8/8。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 233.69ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，不是模型诊断或账单。
+
+- RedactionEngine:82–88,125–130 增补URL与短JWT合成凭据覆盖；RedactionAndProtocolBoundaryMatrixTest:21–68验证有限嵌套JSON、多行、URI与凭据样例及二次脱敏稳定性，:70–127验证混合内容结构、通知、非法ID与catalog generation控制。McpProtocolHandler:547–555显式null不再被当作通知；本轮通过不证明通用凭据零泄漏或完整外部客户端兼容。
+- StdioProxyRunner:337–346,392–403,486–572 对不支持的帧包装停止处理，直接子进程通过ProcessHandle有界结束；ShieldStdioMain:83–122对空白命令/缺值和缺失统计路径诊断改善。StdioProxyShutdownAndCliMatrixTest:155–197使用真实JVM子进程，测试输入/输出分片、早EOF、非零退出、stderr超长行、等待中断以及不支持帧控制；:199–227另验证CLI选项/省略路径。限定测试中的直接子进程，不泛化进程树、任意输出背压或所有中断时序。
+- **CS020 P2 OPEN — Shutdown cleanup interruption.** StdioProxyRunner:488–496,509–515,525–545,554–572 若在关停期间等待直接子进程或等待泵线程时发生中断，存在传播中断之前未走完待处理请求的终态和会话清理的控制流。MatrixTest:125–146,189–190仅对活跃会话中断并断言异常和直接子进程退出，未校验关停阶段未答ID的终态。建议以显式同步的合成测试，在输入结束而输出仍可写时验证关停中断、已接受ID恰一次终态、直接子进程退出、剩余有界清理及异常传播。静态控制流核对，未独立运行新增场景；会话缓存为run内局部，不声称永久泄漏，也不否定原CS005/009有限路径。
+- CS019仍OPEN：压缩/缓存分行生产代码未变，新CRLF测试针对PEM及stdio传输，并非实际检索锚。CS001–007/009–018原范围限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview tag/资产摘要不变，不含后续修复；未发现新增确定P1。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
