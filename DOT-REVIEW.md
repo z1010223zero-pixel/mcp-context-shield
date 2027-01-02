@@ -478,3 +478,14 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS001–007/009–020在既定范围内VERIFIED，#1–6 CLOSED；CS008固定语料门槛通过、整体PARTIAL（真实三臂/native retrieval/usage及Modern独立验收尚待）。旧preview tag和资产未改变。
 
 仅维护审计文档，未执行项目、触发CI、调用API、改main/Issue/release。
+
+
+## 审核记录 043 · 2027-01-02（UTC+8） — Unified egress and protocol state boundaries
+
+审核对象：main `77d5c69eecb5f1d15848763d3c9f21f869df290d`（相对042向前7、落后0，11文件）。独立模型 GPT-6.2 Astra Ultra。[CI53290363199/job165033163524](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53290363199/job/165033163524) Temurin21，557/557（497+58+2），零失败/错误/跳过；新增RedactionConsistencyContractTest 4/4、ProtocolHandlerStateMachineFuzzTest 6/6、CompressorAndRedactionDeterminismFuzzTest 3/3。打包JAR smoke 10/10需分页及召回、28/28、0 errors/leaks、143298→11213估算token、p95 271.62ms、process_group_clean；Stage2 112097→3629估算（96.76%），40/40锚点、8/8样本，self-tests 0 API。
+
+- **CS021 P1 OPEN（部分复验通过）**：RedactionEngine:700–774统一表示，Handler:1000–1028同一安全文本用于阈值以下结果、缓存和摘要。RedactionConsistencyContractTest:85–176 实际handler发现/调用→handle→read/search L19/L20与合成内容、统计；:178–230 双模式小结果、严格模式异类结果与错误/元数据；:232–273正常显示格式清理不虚增脱敏数；:275–288有限普通流式诊断。核心已补强，但完整生产诊断路径仍需在有界条件下验证安全状态一致性；现用例不能关闭全部出口门槛。追加合成、无真实秘密的生产stdio边界回归，并验证后续诊断、终止和资源上限。未观察实际泄露，不公开敏感构造。
+- **CS022 P2 OPEN**：关联标识符应与已受理请求的 JSON-RPC ID 精确一致；统一文本输出处理不应静默改变协议关联字段。若某类ID不支持，应在受理前明确拒绝并保持协议一致。增加合法非敏感字符串ID的双请求、乱序成功与错误回复对照，并核对pending回收。源码确认契约缺口，未实际运行或观察真实串包。新状态机测试主要使用整数，无法证明此边界。
+- ProtocolHandlerStateMachineFuzzTest 6/6覆盖三个handler的600次固定种子交错、深度限制、重复/反向关联及有限标准错误改写，不是600并发真实客户端或通用错误脱敏保证；CompressorAndRedactionDeterminismFuzzTest 3/3有限固定语料、并发及格式负例。CS008固定语料继续通过、真实模型三臂/usage/独立Modern整体PARTIAL。CS001–007/009–020限定VERIFIED、#1–6 CLOSED，旧preview不变。
+
+仅维护审计文档，未运行项目或API、触发CI、改main/Issue/release。
