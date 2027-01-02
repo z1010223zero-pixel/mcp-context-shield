@@ -15,6 +15,7 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 - Sanitized `ShieldStdioMain` CLI errors and validated `--stats` / `--stats-log` flags early before spawning upstream (`#20`).
 
 ### Stability & Extraction
+- Clamped negative `thresholdBytes` values to zero. JVM summaries now count CRLF, LF and lone CR as line breaks and preserve the OOM diagnostic when a long prefix would hide it.
 - Fixed `JvmLogCompressor` failing to mark `has_caused_by_chain` when a `Caused by:` line itself carried the first downstream signal (`#22`).
 - Capped YAML config loading at 1 MiB, recovered truncated JSONL tails, and skipped oversized stats rows (`#21`).
 - Hardened regex search overflow handling, `Suppressed` chains, proxy frames, and JUL log boundaries (`#19`).
