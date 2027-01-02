@@ -9,6 +9,7 @@ import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -112,7 +113,12 @@ public final class StatsLogger {
             else oversized = true;
         }
         if (oversized) return "";
-        return b == -1 && length == 0 ? null : new String(buffer, 0, length, StandardCharsets.UTF_8);
+        if (b == -1 && length == 0) return null;
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(buffer, 0, length)).toString();
+        } catch (CharacterCodingException ignored) {
+            return ""; // Replacement characters could turn a damaged row into a valid event.
+        }
     }
 
     private static boolean isCount(JsonNode node) {
@@ -130,7 +136,7 @@ public final class StatsLogger {
             return 0;
         }
         // Conservative approximation: ~4 chars per token for mixed code/log text
-        return Math.max(1, (text.length() + 3) / 4);
+        return 1 + (text.length() - 1) / 4;
     }
 
     // Caller-supplied identifiers are intentionally ignored, even when previously redacted.
