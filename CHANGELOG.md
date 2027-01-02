@@ -6,6 +6,11 @@ All notable changes to `mcp-context-shield` are documented in this file.
 
 Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `CS-008` remains `OPEN` pending independent re-audit):
 
+### Protocol lifecycle
+
+- Keep rejected requests from changing protocol detection, enforce pending limits for synchronous virtual calls, and ignore unmatched or malformed upstream responses with valid IDs.
+- Bound JSON nesting to 256 levels. Omit raw diagnostics from standard JSON-RPC request errors, transport failures and configuration read errors.
+
 ### Stdio lifecycle and CLI
 
 - Propagate runner interruption after stopping the upstream child. Reject unsupported `Content-Length` envelopes on either NDJSON pipe so their bodies cannot be processed as independent messages.
