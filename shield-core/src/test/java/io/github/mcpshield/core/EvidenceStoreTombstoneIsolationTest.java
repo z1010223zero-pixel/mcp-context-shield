@@ -86,4 +86,84 @@ class EvidenceStoreTombstoneIsolationTest {
         assertNotNull(r4.handleId());
         assertFalse(r4.handleId().isBlank());
     }
+
+    @Test
+    void mixedHighChurnKeepsRetiredHandlesUniqueForOriginalOwnerReadAndSearch() {
+        // Case A: 1 expired anchor followed by 2200 LRU evictions (> old 2048 separate-set cap),
+        // then deterministic supplier attempts to re-issue the expired anchor handle.
+        MutableClock clockA = new MutableClock(Instant.parse("2027-01-02T01:00:00Z"));
+        Deque<String> suppliedA = new ArrayDeque<>();
+        suppliedA.add("ev_expired_anchor");
+        EvidenceStore storeA = new EvidenceStore(10L, 1024L, clockA, 256, 10_000L, 200L,
+                () -> suppliedA.isEmpty() ? EvidenceStore.defaultHandleIdGenerator() : suppliedA.removeFirst());
+
+        var expiredAnchor = storeA.storeRedacted("s1", "u1", "fetch_log", "original expired evidence");
+        assertEquals("ev_expired_anchor", expiredAnchor.handleId());
+        clockA.advanceSeconds(11L);
+        assertEquals(EvidenceStore.Status.HANDLE_EXPIRED,
+                storeA.readChunk("s1", "u1", "ev_expired_anchor", 1, 10).status());
+
+        String bigPayload = "x".repeat(700);
+        for (int i = 0; i < 2200; i++) {
+            var churn = storeA.storeRedacted("s2", "u2", "fetch_log", bigPayload);
+            assertEquals(EvidenceStore.Status.OK, churn.status());
+        }
+        assertTrue(storeA.currentBytes() <= 1024L);
+
+        // Attempt to collide with retained expired handle for both original and another owner
+        suppliedA.add("ev_expired_anchor");
+        var freshSameOwner = storeA.storeRedacted("s1", "u1", "fetch_log", "new unrelated evidence");
+        assertEquals(EvidenceStore.Status.OK, freshSameOwner.status());
+        assertNotEquals("ev_expired_anchor", freshSameOwner.handleId());
+
+        suppliedA.add("ev_expired_anchor");
+        var freshOtherOwner = storeA.storeRedacted("s2", "u2", "fetch_log", "other unrelated evidence");
+        assertEquals(EvidenceStore.Status.OK, freshOtherOwner.status());
+        assertNotEquals("ev_expired_anchor", freshOtherOwner.handleId());
+
+        // Original owner read & search on retired handle MUST still report HANDLE_EXPIRED, never new evidence
+        var readExpired = storeA.readChunk("s1", "u1", "ev_expired_anchor", 1, 10);
+        assertEquals(EvidenceStore.Status.HANDLE_EXPIRED, readExpired.status());
+        assertTrue(readExpired.content().isEmpty());
+        var searchExpired = storeA.search("s1", "u1", "ev_expired_anchor", "unrelated", false, 0, 10);
+        assertEquals(EvidenceStore.Status.HANDLE_EXPIRED, searchExpired.status());
+        assertTrue(searchExpired.matches().isEmpty());
+        assertEquals(EvidenceStore.Status.HANDLE_NOT_FOUND,
+                storeA.readChunk("s2", "u1", "ev_expired_anchor", 1, 10).status());
+
+        // Case B: symmetric — 1 evicted anchor followed by 2200 expirations, then deterministic collision attempt.
+        MutableClock clockB = new MutableClock(Instant.parse("2027-01-02T02:00:00Z"));
+        Deque<String> suppliedB = new ArrayDeque<>();
+        suppliedB.add("ev_evicted_anchor");
+        EvidenceStore storeB = new EvidenceStore(10L, 1024L, clockB, 256, 10_000L, 200L,
+                () -> suppliedB.isEmpty() ? EvidenceStore.defaultHandleIdGenerator() : suppliedB.removeFirst());
+
+        var evictedAnchor = storeB.storeRedacted("s1", "u1", "fetch_log", "y".repeat(700));
+        assertEquals("ev_evicted_anchor", evictedAnchor.handleId());
+        var evictor = storeB.storeRedacted("s2", "u2", "fetch_log", "z".repeat(700));
+        assertEquals(EvidenceStore.Status.OK, evictor.status());
+        assertEquals(EvidenceStore.Status.HANDLE_EVICTED,
+                storeB.readChunk("s1", "u1", "ev_evicted_anchor", 1, 10).status());
+
+        for (int i = 0; i < 2200; i++) {
+            clockB.advanceSeconds(11L);
+            var churn = storeB.storeRedacted("s2", "u2", "fetch_log", "ephemeral-" + i);
+            assertEquals(EvidenceStore.Status.OK, churn.status());
+        }
+        assertTrue(storeB.currentBytes() <= 1024L);
+
+        suppliedB.add("ev_evicted_anchor");
+        var freshAfterEvict = storeB.storeRedacted("s1", "u1", "fetch_log", "replacement evidence");
+        assertEquals(EvidenceStore.Status.OK, freshAfterEvict.status());
+        assertNotEquals("ev_evicted_anchor", freshAfterEvict.handleId());
+
+        var readEvicted = storeB.readChunk("s1", "u1", "ev_evicted_anchor", 1, 10);
+        assertEquals(EvidenceStore.Status.HANDLE_EVICTED, readEvicted.status());
+        assertTrue(readEvicted.content().isEmpty());
+        var searchEvicted = storeB.search("s1", "u1", "ev_evicted_anchor", "replacement", false, 0, 10);
+        assertEquals(EvidenceStore.Status.HANDLE_EVICTED, searchEvicted.status());
+        assertTrue(searchEvicted.matches().isEmpty());
+        assertEquals(EvidenceStore.Status.HANDLE_NOT_FOUND,
+                storeB.readChunk("s1", "u2", "ev_evicted_anchor", 1, 10).status());
+    }
 }
