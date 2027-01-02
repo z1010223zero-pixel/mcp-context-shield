@@ -73,7 +73,7 @@ public final class RedactionEngine {
 
     private static final Pattern URLENCODED_COMPOUND_HEADER = Pattern.compile(
             "(?i)(?<!REDACTED:)(?:"
-                    + "(%22(?:" + SENSITIVE_KEY_ALT + ")%22(?:%20|\\+)*%3A(?:%20|\\+)*)"
+                    + "(%22(?:" + SENSITIVE_KEY_ALT + ")%22(?:%20|\\+)*+%3A(?:%20|\\+)*+)"
                     + "|(\\b(?:" + SENSITIVE_KEY_ALT + ")(?:%3D|%3A))"
                     + ")(?=%7B|%5B)"
     );
@@ -161,7 +161,8 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "URI_CREDENTIAL",
-                    Pattern.compile("(?i)([a-z][a-z0-9+.-]*://)" + USER_INFO),
+                    // Scan each run once, retaining punctuation or digits before the scheme.
+                    Pattern.compile("(?i)(?<![a-z0-9+.-])([0-9+.-]*+[a-z][a-z0-9+.-]*+://)" + USER_INFO),
                     false
             ),
             new Rule(
@@ -183,7 +184,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET_URLENCODED_QUOTED",
-                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*%3A(?:%20|\\+)*%22)(?!\\[REDACTED:|(?:null|true|false|none|empty)%22)((?:[^%\\r\\n]|%(?!22)){4,}+)(%22)"),
+                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*+%3A(?:%20|\\+)*+%22)(?!\\[REDACTED:|(?:null|true|false|none|empty)%22)((?:[^%\\r\\n]|%(?!22)){4,}+)(%22)"),
                     false
             ),
             new Rule(
@@ -212,7 +213,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET_URLENCODED_QUOTED_UNCLOSED",
-                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*%3A(?:%20|\\+)*%22)(?!\\[REDACTED:)((?:[^%\\r\\n]|%(?!22))++)(?=\\r|\\n|$)()"),
+                    Pattern.compile("(?i)(?<!REDACTED:)(%22(?:" + SENSITIVE_KEY_ALT + ")%22)((?:%20|\\+)*+%3A(?:%20|\\+)*+%22)(?!\\[REDACTED:)((?:[^%\\r\\n]|%(?!22))++)(?=\\r|\\n|$)()"),
                     false
             ),
             new Rule(
@@ -697,7 +698,7 @@ public final class RedactionEngine {
 
     // Apply only to log tools. General passthrough retains benign query fields.
     private static final Pattern LOG_QUERY = Pattern.compile(
-            "(?<![^\\s\"<>])([^\\s?\"<>/]*+/[^\\s?\"<>]*+\\?)[^\\s\"<>]+");
+            "(?<![^\\s\"<>])([^\\s?\"<>/]*+/[^\\s?\"<>]*+\\?)(?!\\[REDACTED:QUERY\\](?=[\\s\"<>]|$))[^\\s\"<>]+");
     private static final Pattern LOG_AUTH = Pattern.compile(
             "(?i)(\\b(?:Authorization|X-Api-Key|X-Auth-Token)\\h*[:=]\\h*+)"
                     + "(?!\\[REDACTED:HTTP_SECRET_HEADER\\]\\h*$)[^\\r\\n]+", Pattern.MULTILINE);

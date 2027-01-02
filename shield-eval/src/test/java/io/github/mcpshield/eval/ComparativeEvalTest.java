@@ -215,6 +215,8 @@ class ComparativeEvalTest {
             }
         }
         if (stage2) {
+            assertEquals(40, evidenceLines);
+            assertEquals("96.76", String.format(Locale.ROOT, "%.2f", 100.0 * (rawTotal - shieldTotal) / rawTotal));
             System.out.printf(Locale.ROOT, "Stage 2: %d -> %d estimated tokens (%.2f%% reduction), "
                             + "%d/%d exact summary and blind chunk anchors (100%%), %d/%d cases (100%% evidence)%n",
                     rawTotal, shieldTotal, 100.0 * (rawTotal - shieldTotal) / rawTotal,

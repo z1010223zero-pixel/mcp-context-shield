@@ -65,7 +65,7 @@ public final class JvmLogCompressor {
     private static final Pattern UNIFIED_GC_EVENT = Pattern.compile(
             "(?i)\\bGC\\((\\d+)\\)\\s+Pause\\s+(?:Young|Full|Remark|Cleanup|Mixed)\\b");
     private static final Pattern UNIFIED_GC_START_TAG = Pattern.compile(
-            "(?i)\\[[^\\]]*\\bgc,start\\b[^\\]]*\\]");
+            "(?i)\\[[^\\[\\]]*\\bgc,start\\b[^\\[\\]]*\\]");
     private static final Pattern UNIFIED_TAIL_DURATION = Pattern.compile(
             "(?i)(?:^|\\s)(\\d{1,12}(?:\\.\\d{1,12})?)\\s*(ms|s|secs?)\\s*$");
     private static final Pattern DURATION = Pattern.compile(
@@ -83,7 +83,7 @@ public final class JvmLogCompressor {
     private static final Pattern TRUNCATED = Pattern.compile(
             "(?i)^\\s*\\[(?:[^\\]]*\\b)?truncated(?:\\b[^\\]]*)?\\]\\s*$"
                     + "|(?i)\\[\\s*(?:\\.\\.\\.\\s*)?truncated\\s*\\]"
-                    + "|(?i)^\\s*(?:\\.\\.\\.|…)\\s*(?:truncated|omitted|cut\\s+off)?\\s*$"
+                    + "|(?i)^\\s*(?:\\.\\.\\.|…)\\s*+(?:truncated|omitted|cut\\s+off)?\\s*$"
                     + "|(?i)^\\s*(?:log|output|stack(?:\\s*trace)?|trace|excerpt|response)\\s+(?:was\\s+)?truncated\\b"
                     + "|Caused by:\\s*$"
     );
@@ -97,7 +97,7 @@ public final class JvmLogCompressor {
             "^\\s*(?:-\\s*)?waiting to lock (?:<[^>]+>|monitor\\s+\\S+)");
     private static final Pattern DOWNSTREAM = Pattern.compile(
             "\\b(?:SocketTimeoutException|ConnectTimeoutException|TimeoutException|HttpServerErrorException)\\b"
-                    + "|(?i:\\b(?:HTTP(?:/\\d(?:\\.\\d)?)?|status(?:Code)?)\\s*[:=]?\\s*50[234]\\b"
+                    + "|(?i:\\b(?:HTTP(?:/\\d(?:\\.\\d)?)?|status(?:Code)?)\\s*+(?:[:=]\\s*+)?50[234]\\b"
                     + "|\\b50[234]\\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout)\\b)");
     private static final Pattern ENDPOINT = Pattern.compile(
             "(?i)\\b(?:https?://|(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+/"
