@@ -14,6 +14,8 @@ Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `C
 
 ### Security & Redaction
 
+- Skip malformed UTF-8 stats rows and avoid overflow when estimating tokens for very large strings. Strip ANSI CSI sequences and binary controls from JVM summaries and recheck the cleaned text for sensitive fields.
+
 - Redact password-only Redis and Redis TLS URLs and JWTs with short claims payloads. Upstream list-change messages with an explicit null ID no longer invalidate the tool catalog.
 - Rejected JSON-RPC batch arrays / non-object client messages and non-string `method` values with `-32600` in `McpProtocolHandler`, closing a policy-bypass path where batch arrays forwarded directly to upstream.
 - Clamped negative numeric metrics in `StatsLogger.record`, used saturating addition in `StatsLogger.aggregate`, and redacted missing stats paths in `ShieldStdioMain.formatStats`.
