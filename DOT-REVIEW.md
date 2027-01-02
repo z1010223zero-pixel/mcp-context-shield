@@ -457,3 +457,13 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS018 tracker已同步，CS019/020待同步；CS001–007/009–020既定范围限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage、成熟第三方Modern客户端待验）。旧preview tag/资产摘要不变，未发现本轮新增确定P1/P2。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 041 · 2027-01-02（UTC+8） — Acceptance and tracker synchronization
+
+审核对象：main `7549f05c9bfbe61c7dc18af8826c21a0575a0054`（相对040向前1、落后0，3文件，仅docs）。独立模型 GPT-6.2 Astra Ultra。[CI53272873557/job164977423057](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53272873557/job/164977423057) Temurin21，540/540（480+58+2），零失败/错误/跳过；SharedLineNumberContractTest 5/5、StdioProxyShutdownAndCliMatrixTest 9/9。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 287.77ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，不是模型诊断或账单。
+
+- ACCEPTANCE/REVIEW_TRACKER/ROADMAP同步Audit040，CS019/020只在原门槛VERIFIED，明确孤CR在分页中呈现为LF、非混合行尾逐字节复原，关停TIMED_WAITING不定位具体等待方法，非进程树/二次中断等全面保证。历史229.03ms引用040精确CI，不与本轮287.77ms混淆。生产和测试源码无改动。
+- CS001–007/009–020限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、总体PARTIAL（真实等预算多轮盲测、完整usage与成熟第三方Modern客户端仍待验）。无新增确定P1/P2，旧preview及资产摘要不变。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
