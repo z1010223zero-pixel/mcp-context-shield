@@ -46,8 +46,6 @@ public final class JvmLogCompressor {
     private static final Pattern NEW_LOG_RECORD_HEADER = Pattern.compile(
             "^\\s*(?:" + RECORD_TIME + "|\\[\\d+(?:\\.\\d+)?s?\\]\\[)"
     );
-    private static final Pattern DISPLAY_CONTROLS = Pattern.compile(
-            "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]|[\\x00-\\x08\\x0e-\\x1f\\x7f-\\x84\\x86-\\x9f]");
     private static final Pattern EXCEPTION_HEADER = Pattern.compile(
             "(?i)(?:Exception|Error|Throwable)(?:\\s*[:\\]]|\\s*$)"
     );
@@ -915,7 +913,7 @@ public final class JvmLogCompressor {
         int effectiveMaxBytes = Math.max(MIN_SUMMARY_BYTES, maxSummaryBytesOverride);
         String safeText = redactedText == null ? "" : redactedText;
         int rawBytes = utf8Length(safeText);
-        String plain = DISPLAY_CONTROLS.matcher(safeText).replaceAll("");
+        String plain = RedactionEngine.stripDisplayControls(safeText);
         if (!plain.equals(safeText)) {
             // Removing display controls can join previously split sensitive field names.
             var masked = new RedactionEngine().redactLogText(plain);

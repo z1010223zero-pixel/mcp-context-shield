@@ -400,7 +400,8 @@ public final class RedactionEngine {
         }
 
         public synchronized String redactStreamLine(String line) {
-            if (line == null || line.isEmpty()) {
+            String normalized = line == null ? "" : stripDisplayControls(line);
+            if (normalized.isEmpty()) {
                 if (inPrivateKeyBlock) {
                     privateKeyLineIndex++;
                     return "[REDACTED:PRIVATE_KEY:LINE_" + privateKeyLineIndex + "]";
@@ -421,8 +422,8 @@ public final class RedactionEngine {
                 return "";
             }
 
-            StringBuilder out = new StringBuilder(line.length());
-            String remaining = line;
+            StringBuilder out = new StringBuilder(normalized.length());
+            String remaining = normalized;
             while (!remaining.isEmpty()) {
                 if (inPrivateKeyBlock) {
                     privateKeyLineIndex++;
@@ -696,6 +697,21 @@ public final class RedactionEngine {
         return new StreamingLineRedactor();
     }
 
+    // Strip ANSI CSI sequences and C0/C1 binary controls while preserving \t, \n, and \r
+    // so all output surfaces share one safe representation without shifting physical line numbers (CS-021).
+    private static final Pattern DISPLAY_CONTROLS = Pattern.compile(
+            "(?:\\x1b\\[|\\x9b)[0-?]*+[ -/]*+[@-~]|[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f]"
+    );
+
+    public static String stripDisplayControls(String input) {
+        if (input == null || input.isEmpty()) {
+            return input == null ? "" : input;
+        }
+        return DISPLAY_CONTROLS.matcher(input).replaceAll("");
+    }
+
+    public record JsonRedactionResult(int redactionCount, boolean modified) {}
+
     // Apply only to log tools. General passthrough retains benign query fields.
     private static final Pattern LOG_QUERY = Pattern.compile(
             "(?<![^\\s\"<>])([^\\s?\"<>/]*+/[^\\s?\"<>]*+\\?)(?!\\[REDACTED:QUERY\\](?=[\\s\"<>]|$))[^\\s\"<>]+");
@@ -721,7 +737,7 @@ public final class RedactionEngine {
         if (input == null || input.isEmpty()) {
             return new RedactionResult(input == null ? "" : input, 0);
         }
-        String current = input;
+        String current = stripDisplayControls(input);
         int totalCount = 0;
 
         // 0. Deterministic balanced-delimiter redaction for compound sensitive values ({...} / [...],
@@ -766,12 +782,17 @@ public final class RedactionEngine {
      * Recursively redacts all object keys AND string values in a JSON tree (used for unified egress inspection).
      */
     public int redactJsonTree(JsonNode node) {
-        AtomicInteger count = new AtomicInteger(0);
-        redactJsonNodeRecursive(node, count, false);
-        return count.get();
+        return redactJsonTreeDetailed(node).redactionCount();
     }
 
-    private void redactJsonNodeRecursive(JsonNode node, AtomicInteger count, boolean parentKeySensitive) {
+    public JsonRedactionResult redactJsonTreeDetailed(JsonNode node) {
+        AtomicInteger count = new AtomicInteger(0);
+        boolean[] modified = new boolean[1];
+        redactJsonNodeRecursive(node, count, modified, false);
+        return new JsonRedactionResult(count.get(), modified[0]);
+    }
+
+    private void redactJsonNodeRecursive(JsonNode node, AtomicInteger count, boolean[] modified, boolean parentKeySensitive) {
         if (node == null) {
             return;
         }
@@ -779,35 +800,41 @@ public final class RedactionEngine {
             List<Map.Entry<String, JsonNode>> snapshot = new ArrayList<>(obj.properties());
             for (Map.Entry<String, JsonNode> entry : snapshot) {
                 String origKey = entry.getKey();
+                String cleanKey = stripDisplayControls(origKey);
                 JsonNode val = entry.getValue();
-                boolean keySensitive = parentKeySensitive || SENSITIVE_JSON_KEY.matcher(origKey).matches();
+                boolean keySensitive = parentKeySensitive || SENSITIVE_JSON_KEY.matcher(cleanKey).matches();
                 if (val != null && val.isNumber() && keySensitive) {
                     count.incrementAndGet();
+                    modified[0] = true;
                     val = TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]");
                     obj.set(origKey, val);
                 } else if (val != null && val.isTextual()) {
                     String rawVal = val.asText();
+                    String cleanVal = stripDisplayControls(rawVal);
                     if (keySensitive
-                            && !rawVal.isEmpty()
-                            && !rawVal.startsWith("[REDACTED:")) {
+                            && !cleanVal.isEmpty()
+                            && !cleanVal.startsWith("[REDACTED:")) {
                         count.incrementAndGet();
+                        modified[0] = true;
                         val = TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]");
                         obj.set(origKey, val);
                     } else {
                         RedactionResult valRes = redactText(rawVal);
-                        if (valRes.redactionCount() > 0) {
+                        if (valRes.redactionCount() > 0 || !valRes.redactedText().equals(rawVal)) {
                             count.addAndGet(valRes.redactionCount());
+                            modified[0] = true;
                             val = TextNode.valueOf(valRes.redactedText());
                             obj.set(origKey, val);
                         }
                     }
                 } else {
-                    redactJsonNodeRecursive(val, count, keySensitive);
+                    redactJsonNodeRecursive(val, count, modified, keySensitive);
                 }
 
                 RedactionResult keyRes = redactText(origKey);
-                if (keyRes.redactionCount() > 0) {
+                if (keyRes.redactionCount() > 0 || !keyRes.redactedText().equals(origKey)) {
                     count.addAndGet(keyRes.redactionCount());
+                    modified[0] = true;
                     obj.remove(origKey);
                     obj.set(keyRes.redactedText(), val);
                 }
@@ -817,21 +844,25 @@ public final class RedactionEngine {
                 JsonNode val = arr.get(i);
                 if (val != null && val.isNumber() && parentKeySensitive) {
                     count.incrementAndGet();
+                    modified[0] = true;
                     arr.set(i, TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]"));
                 } else if (val != null && val.isTextual()) {
                     String rawVal = val.asText();
-                    if (parentKeySensitive && !rawVal.isEmpty() && !rawVal.startsWith("[REDACTED:")) {
+                    String cleanVal = stripDisplayControls(rawVal);
+                    if (parentKeySensitive && !cleanVal.isEmpty() && !cleanVal.startsWith("[REDACTED:")) {
                         count.incrementAndGet();
+                        modified[0] = true;
                         arr.set(i, TextNode.valueOf("[REDACTED:JSON_SECRET_FIELD]"));
                     } else {
                         RedactionResult res = redactText(rawVal);
-                        if (res.redactionCount() > 0) {
+                        if (res.redactionCount() > 0 || !res.redactedText().equals(rawVal)) {
                             count.addAndGet(res.redactionCount());
+                            modified[0] = true;
                             arr.set(i, TextNode.valueOf(res.redactedText()));
                         }
                     }
                 } else {
-                    redactJsonNodeRecursive(val, count, parentKeySensitive);
+                    redactJsonNodeRecursive(val, count, modified, parentKeySensitive);
                 }
             }
         }

@@ -739,11 +739,14 @@ public final class McpProtocolHandler {
      * In strictMode, recursively redacts every textual node AND object key in the entire envelope.
      */
     private Action finalizeClientEgress(ObjectNode envelope, String originalRawJson, boolean mutated) {
+        boolean modified = false;
         int redactions = 0;
         if (config.strictMode()) {
-            redactions = redactor.redactJsonTree(envelope);
+            RedactionEngine.JsonRedactionResult res = redactor.redactJsonTreeDetailed(envelope);
+            redactions = res.redactionCount();
+            modified = res.modified();
         }
-        if (mutated || redactions > 0 || originalRawJson == null) {
+        if (mutated || modified || redactions > 0 || originalRawJson == null) {
             return Action.toClient(toJson(envelope));
         }
         return Action.toClient(originalRawJson);
@@ -754,14 +757,15 @@ public final class McpProtocolHandler {
             return Action.toClient(originalRawJson);
         }
         if (root.isTextual()) {
-            RedactionEngine.RedactionResult res = redactor.redactText(root.asText());
-            if (res.redactionCount() > 0) {
+            String raw = root.asText();
+            RedactionEngine.RedactionResult res = redactor.redactText(raw);
+            if (res.redactionCount() > 0 || !res.redactedText().equals(raw)) {
                 return Action.toClient(toJson(TextNode.valueOf(res.redactedText())));
             }
             return Action.toClient(originalRawJson);
         }
-        int redactions = redactor.redactJsonTree(root);
-        return redactions > 0 ? Action.toClient(toJson(root)) : Action.toClient(originalRawJson);
+        RedactionEngine.JsonRedactionResult res = redactor.redactJsonTreeDetailed(root);
+        return (res.modified() || res.redactionCount() > 0) ? Action.toClient(toJson(root)) : Action.toClient(originalRawJson);
     }
 
     private void detectProtocolFromClientRequest(String method, ObjectNode obj) {
@@ -975,8 +979,8 @@ public final class McpProtocolHandler {
         int scrubbedBytes = scrubbedText.getBytes(StandardCharsets.UTF_8).length;
 
         if (scrubbedBytes <= config.thresholdBytes()) {
-            // Below threshold: in strictMode, still output redacted text!
-            if (config.strictMode() || redacted.redactionCount() > 0) {
+            // Below threshold: always emit the unified display-clean redacted text when modified or in strictMode.
+            if (config.strictMode() || redacted.redactionCount() > 0 || !scrubbedText.equals(originalText)) {
                 textItem.set("text", TextNode.valueOf(scrubbedText));
             }
             if (config.strictMode()) {
