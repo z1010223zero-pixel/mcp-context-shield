@@ -741,25 +741,26 @@ public final class JvmLogCompressor {
                     endpoints.removeFirst();
                 }
                 if (endpoint) endpoints.addLast(i);
-                if (nested && inDownstreamEvent && (inStack || i - lastSignal <= context)) {
-                    chain.lines.set(i);
-                    cause = true;
-                    if (CONCRETE_CAUSE.matcher(line).find()) {
-                        concrete = true;
-                        currentEventResolved = true;
+                boolean continuation = nested && inDownstreamEvent && (inStack || i - lastSignal <= context);
+                if (continuation || signal) {
+                    if (!continuation) {
+                        if (!inDownstreamEvent) {
+                            inDownstreamEvent = true;
+                            currentEventResolved = false;
+                        }
+                        endpoints.forEach(chain.lines::set);
                     }
                     if (signal) {
                         lastSignal = i;
                     }
-                    keptFrame = false;
-                    inStack = true;
-                } else if (signal) {
-                    if (!inDownstreamEvent) {
-                        inDownstreamEvent = true;
-                        currentEventResolved = false;
+                    // A Caused by line can itself be the first downstream signal.
+                    if (nested) {
+                        cause = true;
+                        if (CONCRETE_CAUSE.matcher(line).find()) {
+                            concrete = true;
+                            currentEventResolved = true;
+                        }
                     }
-                    lastSignal = i;
-                    endpoints.forEach(chain.lines::set);
                     chain.lines.set(i);
                     keptFrame = false;
                     inStack = true;
