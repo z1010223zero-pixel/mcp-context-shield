@@ -401,3 +401,15 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS001–007/009–017既有范围限定VERIFIED、#1–6结案保持；暂无本差异新增确定P1/P2。CS008固定语料门槛VERIFIED、整体PARTIAL，真实同预算三臂盲测、完整usage及成熟第三方Modern客户端尚待验收。旧preview tag及资产摘要不变。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 036 · 2027-01-02（UTC+8） — Stdio edge controls and retired handle isolation
+
+审核对象：main `a47236cf8fc20467f0d80dc33643008501382725`（相对035向前6、落后0，8文件）。独立模型 GPT-6.2 Astra Ultra。[CI53231939833/job164846814669](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53231939833/job/164846814669) Temurin21，504/504（453+49+2），零失败/错误/跳过；新增EvidenceStoreTombstoneIsolationTest 2/2、StdioFramingAndCancellationEdgeTest 5/5、StatsLoggerAndCliRedactionEdgeTest 2/2。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 310.42ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40固定锚、112097→3629估算。不是实际模型诊断/账单。
+
+- EvidenceStore:230–234,402–439,442–462 分隔已退休句柄归属及处理自定义生成器空值。EvidenceStoreTombstoneIsolationTest:34–61 验证有限过期/淘汰的同会话与不同会话/上游状态，:65–88 验证空/空白/近期重复生成值的回退。**CS-018 P2 OPEN（退休句柄一致性补验）**：需统一存活记录与所有仍保留的退休记录的唯一性生命周期。建议增加混合高周转、确定性生成器重复值的合成回归，验证原所有者read/search不得误关联新证据，同时保留正确状态和有界容量。已有有限测试通过；静态一致性风险，未观测实际访问错误或安全事件，未执行新反例，不宣称默认随机生成器已发生冲突。
+- McpProtocolHandler:380–396 单对象及method类型验证；StdioFramingAndCancellationEdgeTest:159–217 真实测试子进程验证不转发被拒工具、不同ID类型、通知及被允许的未知工具，取消测试是有限通知透传而非命中在途调用后的真实取消。:220–251 超1MiB ASCII合法帧、小容量限制及EOF中断控制，非证明在未收EOF时所有超限帧即时拒绝；上游不完整响应受控终结。:255–294 控制字符、虚拟工具参数与策略优先级，非任意协议消息或所有取消竞态。
+- StatsLogger:92–103,148–156 非负与饱和处理；ShieldStdioMain:121–128缺失统计文件诊断脱敏；StatsLoggerAndCliRedactionEdgeTest:16–48 有限合成坏行、数值、路径标记控制，不是任意路径内容无泄漏或接近Long.MAX_VALUE饱和边界的独立执行。
+- CS001–007/009–017原范围限定VERIFIED，#1–6维持结案，CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview资产摘要不变，不含本轮修复；未发现新的确定P1。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
