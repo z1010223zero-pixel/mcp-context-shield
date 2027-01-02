@@ -7,6 +7,8 @@ All notable changes to `mcp-context-shield` are documented in this file.
 Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `CS-008` remains `OPEN` pending independent re-audit):
 
 ### Security & Redaction
+
+- Redact password-only Redis and Redis TLS URLs and JWTs with short claims payloads. Upstream list-change messages with an explicit null ID no longer invalidate the tool catalog.
 - Rejected JSON-RPC batch arrays / non-object client messages and non-string `method` values with `-32600` in `McpProtocolHandler`, closing a policy-bypass path where batch arrays forwarded directly to upstream.
 - Clamped negative numeric metrics in `StatsLogger.record`, used saturating addition in `StatsLogger.aggregate`, and redacted missing stats paths in `ShieldStdioMain.formatStats`.
 - Scoped `EvidenceStore` expired/evicted tombstones by `(sessionId, upstreamId, handleId)` to eliminate cross-session tombstone existence probing, and guarded `storeRedacted` against `null`/blank handle IDs from custom suppliers.

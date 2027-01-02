@@ -547,7 +547,8 @@ public final class McpProtocolHandler {
 
         // Server -> Client REQUEST (Classic bidirectional request, e.g. roots/list, sampling/createMessage):
         // never touches clientPending and stores no unbounded server-side state.
-        if (hasMethod && hasId) {
+        // Only an absent id denotes a notification. Explicit null must not mutate the catalog.
+        if (hasMethod && obj.has("id")) {
             return finalizeClientEgress(obj, rawJson, false);
         }
 
