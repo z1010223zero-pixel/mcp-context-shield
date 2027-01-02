@@ -467,3 +467,14 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS001–007/009–020限定VERIFIED、#1–6维持结案；CS008固定语料门槛VERIFIED、总体PARTIAL（真实等预算多轮盲测、完整usage与成熟第三方Modern客户端仍待验）。无新增确定P1/P2，旧preview及资产摘要不变。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 042 · 2027-01-02（UTC+8） — Statistics recovery and redacted evidence consistency
+
+审核对象：main `647930598d0b8b5a528cc2d797b05fa09909276d`（相对041向前2、落后0，4文件）。独立模型 GPT-6.2 Astra Ultra。[CI53282551631/job165008368511](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53282551631/job/165008368511) Temurin21，544/544（484+58+2），零失败/错误/跳过；新增StatsLoggerAndExtractorFuzzTest 4/4。固定smoke 10/10需分页、28/28、10/10证据召回、0 errors/leaks，143298→11213估算token，p95 259.02ms，clean shutdown；Stage2 8/8、40/40、112097→3629估算token；head-to-head/LLM self-test 通过，0 API调用。非实际模型账单或独立真实客户端诊断。
+
+- StatsLogger:106–121、134–139 损坏UTF-8整行跳过，正长度估算等价ceil(n/4)且避免int加法溢出；新测试:22–34损坏行和追加恢复、:38–61同JVM 6×32并发写入及非负/总量断言。非跨进程写入、实际超大字符串或模型计费复验。
+- 新摘要显示清理和有限合成测试改善可读性。**CS-021 P1 OPEN**：各输出面脱敏一致性尚未达到闭环验收，需要统一安全表示且保持物理行锚点、对完整协议链（摘要、只读证据索引/缓存、读/搜、小结果）使用无真实秘密的合成数据增加一致性回归，并核对统计含义。本轮测试并不证明所有出口一致；未观察实际泄露。敏感细节不在公共审计记录中展开。
+- CS001–007/009–020在既定范围内VERIFIED，#1–6 CLOSED；CS008固定语料门槛通过、整体PARTIAL（真实三臂/native retrieval/usage及Modern独立验收尚待）。旧preview tag和资产未改变。
+
+仅维护审计文档，未执行项目、触发CI、调用API、改main/Issue/release。
