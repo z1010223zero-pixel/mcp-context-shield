@@ -337,6 +337,10 @@ public final class StdioProxyRunner {
                     if (line.isBlank()) {
                         continue;
                     }
+                    if (isLengthHeader(line)) {
+                        proxyErr.println("[mcp-shield] Unsupported upstream Content-Length framing; expected NDJSON");
+                        break;
+                    }
                     McpProtocolHandler.Action action = handler.onUpstreamMessage(line);
                     if (action.respondToClient() != null) {
                         writeLine(clientWriter, clientWriteLock, action.respondToClient());
@@ -387,6 +391,12 @@ public final class StdioProxyRunner {
                     String line = bounded.content();
                     if (line.isBlank()) {
                         continue;
+                    }
+                    if (isLengthHeader(line)) {
+                        safeWriteLine(clientWriter, clientWriteLock,
+                                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,"
+                                        + "\"message\":\"Unsupported Content-Length framing; expected NDJSON\"}}");
+                        break;
                     }
                     if (!upstream.isAlive()) {
                         handler.freezeAdmission();
@@ -473,6 +483,7 @@ public final class StdioProxyRunner {
             }
         });
 
+        int exitCode;
         try {
             sessionDone.await();
         } finally {
@@ -511,18 +522,7 @@ public final class StdioProxyRunner {
             }
 
             // 3. Bounded upstream shutdown: never hang indefinitely on waitFor()
-            boolean exited = upstream.waitFor(graceShutdownMs, TimeUnit.MILLISECONDS);
-            if (!exited) {
-                proxyErr.println("[mcp-shield] Upstream did not exit within " + graceShutdownMs + "ms; sending destroy()");
-                upstream.destroy();
-                exited = upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
-                if (!exited) {
-                    proxyErr.println("[mcp-shield] Upstream ignored destroy(); sending destroyForcibly()");
-                    upstream.destroyForcibly();
-                    upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
-                }
-            }
-            int exitCode = upstream.isAlive() ? 137 : upstream.exitValue();
+            exitCode = stopUpstream(upstream, proxyErr);
             stdinCloser.join(200L);
             clientInPump.join(200L);
 
@@ -542,7 +542,33 @@ public final class StdioProxyRunner {
             }
 
             store.clearSession(sessionId);
-            return exitCode;
+        }
+        return exitCode;
+    }
+
+    // Never interpret the body of an unsupported envelope as a separate NDJSON request.
+    private static boolean isLengthHeader(String line) {
+        return line.stripLeading().regionMatches(true, 0, "Content-Length:", 0, "Content-Length:".length());
+    }
+
+    private int stopUpstream(Process upstream, PrintStream proxyErr) throws InterruptedException {
+        // Process.destroy() may close streams synchronously behind a blocked writer.
+        ProcessHandle child = upstream.toHandle();
+        try {
+            if (!upstream.waitFor(graceShutdownMs, TimeUnit.MILLISECONDS)) {
+                proxyErr.println("[mcp-shield] Upstream did not exit within " + graceShutdownMs + "ms; sending destroy()");
+                child.destroy();
+                if (!upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS)) {
+                    proxyErr.println("[mcp-shield] Upstream ignored destroy(); sending destroyForcibly()");
+                    child.destroyForcibly();
+                    upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
+                }
+            }
+            return upstream.isAlive() ? 137 : upstream.exitValue();
+        } catch (InterruptedException interrupted) {
+            child.destroyForcibly();
+            upstream.waitFor(forceShutdownMs, TimeUnit.MILLISECONDS);
+            throw interrupted;
         }
     }
 

@@ -6,6 +6,12 @@ All notable changes to `mcp-context-shield` are documented in this file.
 
 Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `CS-008` remains `OPEN` pending independent re-audit):
 
+### Stdio lifecycle and CLI
+
+- Propagate runner interruption after stopping the upstream child. Reject unsupported `Content-Length` envelopes on either NDJSON pipe so their bodies cannot be processed as independent messages.
+- Reject option-like path values and blank upstream commands. Omit missing stats paths from CLI output.
+- Add JVM subprocess coverage for fragmented frames, stderr floods, early EOF, nonzero exits, child cleanup and CLI diagnostics.
+
 ### Security & Redaction
 
 - Redact password-only Redis and Redis TLS URLs and JWTs with short claims payloads. Upstream list-change messages with an explicit null ID no longer invalidate the tool catalog.
