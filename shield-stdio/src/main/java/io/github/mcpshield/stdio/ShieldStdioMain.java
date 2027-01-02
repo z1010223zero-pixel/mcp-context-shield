@@ -1,6 +1,5 @@
 package io.github.mcpshield.stdio;
 
-import io.github.mcpshield.core.RedactionEngine;
 import io.github.mcpshield.core.ShieldConfig;
 import io.github.mcpshield.core.StatsLogger;
 
@@ -84,7 +83,7 @@ public final class ShieldStdioMain {
             }
         }
 
-        if (upstreamCmd.isEmpty()) {
+        if (upstreamCmd.isEmpty() || upstreamCmd.getFirst().isBlank()) {
             printUsage();
             System.exit(2);
         }
@@ -116,13 +115,12 @@ public final class ShieldStdioMain {
     }
 
     private static boolean hasValue(String[] args, int i) {
-        return i + 1 < args.length && !args[i + 1].isBlank() && !args[i + 1].startsWith("--");
+        return i + 1 < args.length && !args[i + 1].isBlank() && !args[i + 1].startsWith("-");
     }
 
     static String formatStats(Path statsPath) throws Exception {
         if (statsPath == null || !Files.exists(statsPath)) {
-            String safePath = new RedactionEngine().redactLine(String.valueOf(statsPath));
-            return "No stats file found at: " + safePath + System.lineSeparator();
+            return "No stats file found at: [path omitted]" + System.lineSeparator();
         }
         StatsLogger.Totals totals = StatsLogger.aggregate(statsPath);
         return String.join(System.lineSeparator(),
