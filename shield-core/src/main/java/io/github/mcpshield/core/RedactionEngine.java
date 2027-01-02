@@ -189,9 +189,10 @@ public final class RedactionEngine {
                     Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)\")(?!\\[REDACTED:|(?:null|true|false|none|empty)\")((?:[^\"\\\\\\r\\n]|\\\\.){4,}+)(\")"),
                     false
             ),
+            // YAML doubles embedded apostrophes. Consume each pair as one unit, even at EOF.
             new Rule(
                     "KV_SECRET_QUOTED_SQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:|(?:null|true|false|none|empty)')((?:[^'\\\\\\r\\n]|\\\\.){4,}+)(')"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:|(?:null|true|false|none|empty)'(?!'))((?:''|[^'\\\\\\r\\n]|\\\\.){4,}+)(')"),
                     false
             ),
             // Malformed / genuinely unclosed escaped-JSON, nested JSON literal, URL-encoded JSON, or quoted secrets
@@ -219,7 +220,7 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "KV_SECRET_UNCLOSED_SQ",
-                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:)((?:[^'\\\\\\r\\n]|\\\\.)++\\\\?|\\\\)(?=\\r|\\n|$)()"),
+                    Pattern.compile("(?i)(?<!REDACTED:)\\b(" + SENSITIVE_KEY_ALT + ")(\\s*[:=]\\s*(?<!\\\\)')(?!\\[REDACTED:)((?:''|[^'\\\\\\r\\n]|\\\\.)++\\\\?|\\\\)(?=\\r|\\n|$)()"),
                     false
             ),
             new Rule(
