@@ -423,3 +423,14 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS017 tracker同步为限定VERIFIED，CS001–007/009–018既定范围及#1–6结案保持；本diff无新增确定P1/P2。CS008固定语料门槛VERIFIED、整体PARTIAL，真实同预算三臂盲测、完整usage及成熟第三方Modern客户端未完成。旧preview tag与资产摘要不变，不含本轮修复。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 038 · 2027-01-02（UTC+8） — Mixed line terminators and OOM anchors
+
+审核对象：main `00bf4d9f4d6f981fc549a6a125e71d9248cabe7b`（相对037向前2、落后0，4文件）。独立模型 GPT-6.2 Astra Ultra。[CI53251461657/job164909473061](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53251461657/job/164909473061) Temurin21，511/511（460+49+2），零失败/错误/跳过；新增ShieldConfigAndCompressorAdversarialTest 6/6。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 359.69ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，不是模型诊断或账单。
+
+- ShieldConfig:45–50 阈值最小0，AdversarialTest:21–35 有限int边界和不支持profile；JvmLogCompressor:360–390,472–485 为长前缀后的OOM锚增加保留路径，:915支持混合换行。Test:47–99 覆盖混合终止符、深层suppressed和重复栈帧下另一根因、1MiB单行末端OOM在512/8192预算下保留、非BMP字符截取。仅压缩器/配置组件；非实际句柄取回或全部非OOM长行锚保证。
+- **CS-019 P2 OPEN — shared line-number contract.** 新压缩器:915与EvidenceStore:228,242 的分行契约不一致。McpProtocolHandler:970–998 将同一已脱敏文本依次缓存和压缩，RedactionEngine:703–715,717–756 对不触发规则的文本不转换换行。直接沿用本轮mixedTerminatorsKeepSourceNumbersAndOriginalByteCount合成样例，摘要5行且OOM锚L4，而缓存只有3行且OOM在L3；readChunk:273–288 会将越界起点限制为最后一行，因此无法按摘要L4取回同一编号。新增测试只调用压缩器并给合成句柄，未覆盖实际store/search/read联动。建议统一物理行切分语义并保持原UTF-8字节计量口径，新增tools/call→search→read_chunk的CR-only、CRLF、LF及混合/末尾空行真实协议回归，断言行数、同锚编号和字节数。源码及确定性分行核算，未执行该协议反例；未观察生产事故，也不否定旧CS004在原有限输入上的验收。
+- CS001–007/009–018原范围限定VERIFIED，#1–6维持结案；CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview tag、资产摘要不变，不含后续修复；未发现新的确定P1。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
