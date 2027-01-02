@@ -184,6 +184,7 @@ public final class EvidenceStore {
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
     private final Set<String> evictedHandles = new LinkedHashSet<>();
     private final Set<String> expiredHandles = new LinkedHashSet<>();
+    private final Set<String> seenTombstoneHandleIds = new LinkedHashSet<>();
     private long currentBytes = 0L;
 
     public EvidenceStore(long ttlSeconds, long maxBytes) {
@@ -227,7 +228,8 @@ public final class EvidenceStore {
         }
 
         String handleId = handleIdSupplier.get();
-        while (entries.containsKey(handleId) || evictedHandles.contains(handleId) || expiredHandles.contains(handleId)) {
+        while (handleId == null || handleId.isBlank()
+                || entries.containsKey(handleId) || seenTombstoneHandleIds.contains(handleId)) {
             handleId = defaultHandleIdGenerator();
         }
         List<String> lines = List.of(normalized.split("\n", -1));
@@ -238,7 +240,7 @@ public final class EvidenceStore {
         while (currentBytes + bytes > maxBytes && it.hasNext()) {
             Map.Entry<String, Entry> oldest = it.next();
             currentBytes -= oldest.getValue().byteSize;
-            recordTombstone(evictedHandles, oldest.getKey());
+            recordTombstone(evictedHandles, oldest.getValue().sessionId, oldest.getValue().upstreamId, oldest.getKey());
             it.remove();
         }
 
@@ -403,10 +405,11 @@ public final class EvidenceStore {
         }
         Entry entry = entries.get(handleId);
         if (entry == null) {
-            if (expiredHandles.contains(handleId)) {
+            String tKey = tombstoneKey(sessionId, upstreamId, handleId);
+            if (expiredHandles.contains(tKey)) {
                 return Status.HANDLE_EXPIRED;
             }
-            if (evictedHandles.contains(handleId)) {
+            if (evictedHandles.contains(tKey)) {
                 return Status.HANDLE_EVICTED;
             }
             return Status.HANDLE_NOT_FOUND;
@@ -417,7 +420,7 @@ public final class EvidenceStore {
         if (!clock.instant().isBefore(entry.expiresAt)) {
             entries.remove(handleId);
             currentBytes -= entry.byteSize;
-            recordTombstone(expiredHandles, handleId);
+            recordTombstone(expiredHandles, entry.sessionId, entry.upstreamId, handleId);
             return Status.HANDLE_EXPIRED;
         }
         return Status.OK;
@@ -430,16 +433,28 @@ public final class EvidenceStore {
             Map.Entry<String, Entry> e = it.next();
             if (!now.isBefore(e.getValue().expiresAt)) {
                 currentBytes -= e.getValue().byteSize;
-                recordTombstone(expiredHandles, e.getKey());
+                recordTombstone(expiredHandles, e.getValue().sessionId, e.getValue().upstreamId, e.getKey());
                 it.remove();
             }
         }
     }
 
-    private void recordTombstone(Set<String> set, String handleId) {
-        set.add(handleId);
+    private static String tombstoneKey(String sessionId, String upstreamId, String handleId) {
+        return (sessionId == null ? "" : sessionId) + "\0" + (upstreamId == null ? "" : upstreamId) + "\0" + handleId;
+    }
+
+    private void recordTombstone(Set<String> set, String sessionId, String upstreamId, String handleId) {
+        set.add(tombstoneKey(sessionId, upstreamId, handleId));
         if (set.size() > 1024) {
             Iterator<String> it = set.iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        seenTombstoneHandleIds.add(handleId);
+        if (seenTombstoneHandleIds.size() > 2048) {
+            Iterator<String> it = seenTombstoneHandleIds.iterator();
             if (it.hasNext()) {
                 it.next();
                 it.remove();
