@@ -912,7 +912,7 @@ public final class JvmLogCompressor {
     ) {
         int effectiveMaxBytes = Math.max(MIN_SUMMARY_BYTES, maxSummaryBytesOverride);
         String safeText = redactedText == null ? "" : redactedText;
-        String[] lines = safeText.split("\r\n?|\n", -1);
+        String[] lines = EvidenceStore.splitPhysicalLines(safeText, false);
         int totalLines = lines.length;
         int rawBytes = utf8Length(safeText);
         FaultEvidence faults = new FaultEvidence(lines);

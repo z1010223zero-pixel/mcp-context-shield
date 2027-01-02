@@ -1070,19 +1070,28 @@ public final class RedactionEngine {
     }
 
     private static String formatLinePreservingTag(String raw, String tag) {
-        if (raw.indexOf('\n') < 0) {
+        if (raw.indexOf('\n') < 0 && raw.indexOf('\r') < 0) {
             return "[REDACTED:" + tag + "]";
         }
-        String[] lines = raw.split("\n", -1);
         StringBuilder preserved = new StringBuilder();
-        for (int i = 0; i < lines.length; i++) {
-            if (i > 0) {
+        int lineNum = 1;
+        int len = raw.length();
+        preserved.append("[REDACTED:").append(tag).append(":LINE_").append(lineNum).append(']');
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c == '\r') {
+                if (i + 1 < len && raw.charAt(i + 1) == '\n') {
+                    preserved.append("\r\n");
+                    i++;
+                } else {
+                    preserved.append('\r');
+                }
+                lineNum++;
+                preserved.append("[REDACTED:").append(tag).append(":LINE_").append(lineNum).append(']');
+            } else if (c == '\n') {
                 preserved.append('\n');
-            }
-            boolean hasCr = lines[i].endsWith("\r");
-            preserved.append("[REDACTED:").append(tag).append(":LINE_").append(i + 1).append(']');
-            if (hasCr) {
-                preserved.append('\r');
+                lineNum++;
+                preserved.append("[REDACTED:").append(tag).append(":LINE_").append(lineNum).append(']');
             }
         }
         return preserved.toString();
@@ -1090,20 +1099,7 @@ public final class RedactionEngine {
 
     private String buildReplacement(Rule rule, Matcher matcher) {
         if (rule.multilinePreserve()) {
-            String raw = matcher.group(0);
-            String[] lines = raw.split("\n", -1);
-            StringBuilder preserved = new StringBuilder();
-            for (int i = 0; i < lines.length; i++) {
-                if (i > 0) {
-                    preserved.append('\n');
-                }
-                boolean hasCr = lines[i].endsWith("\r");
-                preserved.append("[REDACTED:").append(rule.name()).append(":LINE_").append(i + 1).append(']');
-                if (hasCr) {
-                    preserved.append('\r');
-                }
-            }
-            return preserved.toString();
+            return formatLinePreservingTag(matcher.group(0), rule.name());
         }
         return switch (rule.name()) {
             case "JDBC_PROPERTIES" -> JDBC_PROPERTY.matcher(matcher.group()).replaceAll("$1[REDACTED:KV_SECRET]");

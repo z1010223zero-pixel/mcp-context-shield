@@ -180,6 +180,38 @@ public final class EvidenceStore {
     }
     private static final int MAX_RETIRED_HANDLES_PER_STATUS = 1024;
 
+    /**
+     * Shared physical line-splitting contract used by both EvidenceStore and JvmLogCompressor
+     * so LF, CRLF, CR-only, and mixed-EOL logs always agree on 1-based line numbers and trailing blank lines.
+     * When {@code preserveCrlfCarriageReturn} is true, CRLF lines retain their trailing {@code \r} so
+     * {@link #readChunk} (which joins lines with {@code \n}) preserves exact CRLF line endings while still
+     * splitting standalone {@code \r} (CR-only) terminators identically to {@link JvmLogCompressor}.
+     */
+    static String[] splitPhysicalLines(String text, boolean preserveCrlfCarriageReturn) {
+        String s = text == null ? "" : text;
+        List<String> out = new ArrayList<>();
+        int start = 0;
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '\r') {
+                if (i + 1 < len && s.charAt(i + 1) == '\n') {
+                    out.add(s.substring(start, preserveCrlfCarriageReturn ? i + 1 : i));
+                    i++;
+                    start = i + 1;
+                } else {
+                    out.add(s.substring(start, i));
+                    start = i + 1;
+                }
+            } else if (c == '\n') {
+                out.add(s.substring(start, i));
+                start = i + 1;
+            }
+        }
+        out.add(s.substring(start));
+        return out.toArray(String[]::new);
+    }
+
     private record RetiredOwner(String sessionId, String upstreamId) {
         boolean matches(String sessionId, String upstreamId) {
             return Objects.equals(this.sessionId, sessionId) && Objects.equals(this.upstreamId, upstreamId);
@@ -239,7 +271,7 @@ public final class EvidenceStore {
                 || evictedTombstones.containsKey(handleId)) {
             handleId = defaultHandleIdGenerator();
         }
-        List<String> lines = List.of(normalized.split("\n", -1));
+        List<String> lines = List.of(splitPhysicalLines(normalized, true));
         Instant expiresAt = clock.instant().plusSeconds(ttlSeconds);
 
         // Enforce byte cap via LRU eviction before adding new entry
