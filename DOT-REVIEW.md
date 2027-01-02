@@ -378,3 +378,15 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS-016 tracker同步为限定VERIFIED，与030一致。CS008固定语料离线门槛VERIFIED、整体PARTIAL，同预算真实三臂盲测、完整usage与成熟第三方Modern客户端待验；#1–6原结案无需操作。本diff暂无新增确定P1/P2。旧preview tag仍2361fbd、资产摘要未变，不含此修复。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 034 · 2027-01-02（UTC+8） — Late causal evidence and bounded local metadata
+
+审核对象：main `816bae842414373e4d10fba8fbf68ba81ee524ac`（相对033向前4、落后0，5文件）。独立模型 GPT-6.2 Astra Ultra。[CI53221227284/job164812090053](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53221227284/job/164812090053) Temurin21，206/206（162+42+2）零失败/错误/跳过；新增MultiChainAndPolicyBoundaryTest 18/18、YamlBombAndStatsRecoveryHardeningTest 11/11。构建JAR Shield-only smoke 10/10需分页并通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 349.16ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定合成证据，不是实际模型诊断或账单。
+
+- JvmLogCompressor:720–766,769–785 处理首个downstream信号即nested concrete cause的情况；MultiChainAndPolicyBoundaryTest:28–111 以11条前导链和第12条验证8条展示、4条遗漏、late OOM/downstream/startup/deadlock及原始行号，另有无业务栈帧的首因果timeout正控。suppressed/elided例仅检查全局标志，无实际句柄回读或所有晚到信号展示保证；CS017既定范围保持限定VERIFIED。:151–197 字面工具名、UTF8阈值511/512原样、513压缩、摘要预算及不支持类型的受控处理/不缓存。
+- ShieldConfig:38–40,136–156,176–179 在YAML解析前按1 MiB字节上限限制读取；YamlBombAndStatsRecoveryHardeningTest:26–81 固定别名、类型/数值、默认值/BOM、目录和超限注释等正负控。依赖库本身的解析限制，不是新自定义安全解析器或所有YAML资源边界证明；缺恰好上限与多字节边界的独立对照。
+- StatsLogger:72–115 按64 KiB行保留上限并受控排空，:152–174 对未结束旧记录分隔后追加，JVM本地锁与best effort I/O；同Test:88–150验证合成旧碎片后新事件、超大整行、合法末行、4 writer×20和并发reader、long计数与路径错误。不等价跨进程锁、原子快照、实际断电/进程崩溃或落盘持久性；建议补精确边界三组及需支持多进程时明确契约。
+- CS008固定语料门槛仍VERIFIED、整体PARTIAL，真实同预算三臂、完整usage和成熟第三方Modern客户端未完成。CS001–007/009–017既有范围和#1–6结案保持，暂无新增确定P1/P2。旧preview tag与资产摘要未变，不含本次修复。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
