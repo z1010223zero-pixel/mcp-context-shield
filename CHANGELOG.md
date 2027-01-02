@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to `mcp-context-shield` are documented in this file.
+
+## [Unreleased]
+
+Stage 2 deterministic extraction, redaction, and stdio proxy hardening (note: `CS-008` remains `OPEN` pending independent re-audit):
+
+### Security & Redaction
+- Rejected JSON-RPC batch arrays / non-object client messages and non-string `method` values with `-32600` in `McpProtocolHandler`, closing a policy-bypass path where batch arrays forwarded directly to upstream.
+- Fixed `RedactionEngine` leaking secret suffixes after doubled apostrophes (`''`) in YAML single-quoted values (`#23`).
+- Hardened JSON-RPC envelope validation and adversarial redaction rules (`#16`).
+- Sanitized `ShieldStdioMain` CLI errors and validated `--stats` / `--stats-log` flags early before spawning upstream (`#20`).
+
+### Stability & Extraction
+- Fixed `JvmLogCompressor` failing to mark `has_caused_by_chain` when a `Caused by:` line itself carried the first downstream signal (`#22`).
+- Capped YAML config loading at 1 MiB, recovered truncated JSONL tails, and skipped oversized stats rows (`#21`).
+- Hardened regex search overflow handling, `Suppressed` chains, proxy frames, and JUL log boundaries (`#19`).
+- Prevented double-counting Spring OOM entries and preserved anchors under tight UTF-8 budgets (`#18`).
+- Saturated search integer arguments before narrowing (`CS-016`) and decoupled exception-chain span scanning from the 8-chain render cap (`CS-017`).
+- Hardened stderr draining, stdout diagnostics, and reader shutdown join in `StdioProxyRunner` (`#17`).
+
+### Tests
+- Added pure-JVM `StdioFramingAndCancellationEdgeTest` covering batch/policy bypass rejection, >1 MiB single-line frames, unterminated EOF bursts, control characters, virtual tool malformed arguments, and allowlist/denylist precedence.
+- Added `RedactionFuzzAndConcurrencyStressTest` (288 deterministic redaction cases + 16-thread / 8-session `EvidenceStore` stress test), `MultiChainAndPolicyBoundaryTest`, and `ShieldCliAndBurstResilienceTest`.
+
+## [v0.1.0-preview]
+
+Initial public preview release:
+- Single-upstream Java 21 stdio proxy (`shield-stdio`) with virtual-thread framing, bounded line reading, and stateful cross-line egress redaction.
+- Deterministic JVM log extraction (`shield-core`) with cached redacted evidence handles (`shield_read_chunk`, `shield_search_output`).
+- Offline comparative evaluation harness (`shield-eval`) reporting Stage 2 `96.76%` token reduction across 8 cases with `40/40` exact summary and blind chunk anchors.
+- IDE MCP configuration examples and preview documentation.
