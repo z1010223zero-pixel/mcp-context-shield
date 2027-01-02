@@ -82,7 +82,8 @@ public final class RedactionEngine {
     // in logged passwords, but don't mistake host:port or an IPv6 literal for userinfo.
     private static final String USER_CHAR = "[^\\s:/@?#;\\[\\]\"]";
     private static final String USER_INFO =
-            "(" + USER_CHAR + "(?:(?!%3A)" + USER_CHAR + ")*+(?::(?!\\d+[;/?#])|%3A)"
+            // Password-only Redis URLs use an empty username before the colon.
+            "((?:(?!%3A)" + USER_CHAR + ")*+(?::(?!\\d+[;/?#])|%3A)"
                     + "(?:[^\\s/?#\"]+|[^\\s\"]+))(@)";
     // Scope user= to JDBC URLs so GC timing fields and ordinary user names survive.
     private static final String JDBC_PROPERTY_VALUE =
@@ -124,7 +125,8 @@ public final class RedactionEngine {
             ),
             new Rule(
                     "JWT_TOKEN",
-                    Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}+"),
+                    // An empty JSON claims object encodes to just three base64url characters.
+                    Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{3,}\\.[A-Za-z0-9_-]{8,}+"),
                     false
             ),
             new Rule(
