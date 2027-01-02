@@ -45,6 +45,7 @@ public record ShieldConfig(
     }
 
     public ShieldConfig {
+        thresholdBytes = Math.max(0, thresholdBytes);
         // Bound seconds before EvidenceStore adds the TTL to the current Instant.
         if (cacheTtlSeconds > Long.MAX_VALUE / 1000) {
             throw new IllegalArgumentException("cacheTtlSeconds exceeds millisecond range");

@@ -360,10 +360,9 @@ public final class JvmLogCompressor {
                 if (blockAnchors != null) {
                     blockAnchors.add(group);
                 }
-                return trimUtf8(lines[index], MAX_ANCHOR_LINE_BYTES);
             }
             if (anchors.get(index)) {
-                return trimUtf8(lines[index], MAX_ANCHOR_LINE_BYTES);
+                return trimAnchor(lines[index], MAX_ANCHOR_LINE_BYTES);
             }
             return trimUtf8(lines[index], 240);
         }
@@ -388,7 +387,7 @@ public final class JvmLogCompressor {
             if (avail < 16) {
                 return "";
             }
-            return prefix + trimUtf8(best.content, avail) + "\n";
+            return prefix + trimAnchor(best.content, avail) + "\n";
         }
 
         boolean hasUnemittedAnchors() {
@@ -470,8 +469,20 @@ public final class JvmLogCompressor {
             return emittedCount > 0 || noticeAppended ? sb.toString() : "";
         }
 
+        private static String trimAnchor(String line, int maxBytes) {
+            String clipped = trimUtf8(line, maxBytes);
+            // A long log prefix can hide the very OOM that promoted this line.
+            if (clipped.length() < line.length() && !OOM.matcher(clipped).find()) {
+                Matcher oom = OOM.matcher(line);
+                if (oom.find() && oom.start() > 0) {
+                    return "... " + trimUtf8(line.substring(oom.start()), maxBytes - 4);
+                }
+            }
+            return clipped;
+        }
+
         private static String formatAnchorGroup(AnchorGroup g) {
-            String trimmed = trimUtf8(g.content, MAX_ANCHOR_LINE_BYTES);
+            String trimmed = trimAnchor(g.content, MAX_ANCHOR_LINE_BYTES);
             if (g.count == 1) {
                 return "L" + (g.firstIndex + 1) + ": " + trimmed + "\n";
             }
@@ -901,7 +912,7 @@ public final class JvmLogCompressor {
     ) {
         int effectiveMaxBytes = Math.max(MIN_SUMMARY_BYTES, maxSummaryBytesOverride);
         String safeText = redactedText == null ? "" : redactedText;
-        String[] lines = safeText.split("\n", -1);
+        String[] lines = safeText.split("\r\n?|\n", -1);
         int totalLines = lines.length;
         int rawBytes = utf8Length(safeText);
         FaultEvidence faults = new FaultEvidence(lines);
