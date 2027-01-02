@@ -413,3 +413,13 @@ CS008固定语料离线VERIFIED、整体PARTIAL，其他CS及#1–6原限定状�
 - CS001–007/009–017原范围限定VERIFIED，#1–6维持结案，CS008固定语料门槛VERIFIED、整体PARTIAL（真实同预算三臂盲测、完整usage及成熟第三方Modern客户端待验）。旧preview资产摘要不变，不含本轮修复；未发现新的确定P1。
 
 仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
+
+
+## 审核记录 037 · 2027-01-02（UTC+8） — Retired-handle lifecycle regression
+
+审核对象：main `294e58c4375a4d00397a148136d065eb2a505bdc`（相对036向前2、落后0，3文件）。独立模型 GPT-6.2 Astra Ultra。[CI53241202081/job164876662455](https://github.com/z1010223zero-pixel/mcp-context-shield/actions/runs/53241202081/job/164876662455) Temurin21，505/505（454+49+2），零失败/错误/跳过；EvidenceStoreTombstoneIsolationTest 3/3。构建JAR Shield-only smoke 10/10需分页且通过、28/28目标行、10/10召回、0工具错误/合成泄漏，143298→11213估算、p95 225.32ms、process-group clean；HEAD_TO_HEAD_SELF_TEST_OK、LLM自检0 API、Stage2 8/8、40/40锚、112097→3629估算。固定语料，不是模型诊断或账单。
+
+- **CS-018 P2 VERIFIED（仍在保留范围内的退休句柄）**：EvidenceStore:181–193,234–242,412–430,441–457 将退休状态和所有者保留统一到有界映射，分配直接检查现存记录与两类退休记录，状态查找同时验证所有者；去掉独立注册表。EvidenceStoreTombstoneIsolationTest:90–167 两组对称高周转（2200轮合成写入、2200轮推进时钟后写入），确定性生成器重复提供原锚ID，断言分配回退、原所有者read/search仍返回原退休状态且内容/匹配为空、不同会话或上游返回not found、有效负载容量受限。第一组是2200轮写入，不能等同精确2200次逐出。补齐036限定验收；不证明退休记录永久保留、任意供应器/跨进程、总heap上界或真实外部MCP客户端。没有实际泄漏观测，本次未独立执行源码。
+- CS017 tracker同步为限定VERIFIED，CS001–007/009–018既定范围及#1–6结案保持；本diff无新增确定P1/P2。CS008固定语料门槛VERIFIED、整体PARTIAL，真实同预算三臂盲测、完整usage及成熟第三方Modern客户端未完成。旧preview tag与资产摘要不变，不含本轮修复。
+
+仅维护审计文档，未执行项目/API、触发CI、修改main/Issue/release。
